@@ -239,6 +239,8 @@ def safe_result(value, detail=None):
                     available=r.get('available') is True)
         if isinstance(r.get('color'), str) and re.fullmatch('[0-9a-fA-F]{6}', r['color']):
             item['color'] = r['color']
+        if isinstance(r.get('identity'),str) and re.fullmatch('[0-9a-f]{64}',r['identity']):
+            item['identity']=r['identity']
         if r.get('hasCover') is True:
             item['hasCover'] = True
         if 'total' in result:
@@ -296,6 +298,7 @@ class Library:
         self.queue_reader = None
         self.queue_seq = None
         self.successor = None
+        self.local_index = False
         self.reading_queue = threading.Lock()
         self.details = None
         self.thumbs = None
@@ -541,6 +544,7 @@ class Library:
                 if not isinstance(row, dict):
                     continue
                 row.pop('ref', None)
+                row.pop('identity', None)
                 kind = row.get('type')
                 if not isinstance(kind, str) or kind.removeprefix('library-') not in MEDIA:
                     continue
@@ -549,6 +553,8 @@ class Library:
                     continue
                 # Reuse a handle for the same recording within this browser
                 # session, including after returning from the clock.
+                if self.local_index and args['kind'] not in QUEUE:
+                    row['identity']=hashlib.sha256((kind+'/'+row['id']).encode()).hexdigest()
                 key = (kind, row['id'])
                 token = self.tokens.get(key) or secrets.token_hex(12)
                 row['ref'] = token

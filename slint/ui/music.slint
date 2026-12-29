@@ -121,6 +121,8 @@ export component Player inherits Window {
     in property <bool> has-back;
     in property <bool> has-more;
     in property <bool> working;
+    in property <bool> can-prime;
+    in property <bool> priming;
     in property <string> pending-name;
     in property <image> pending-cover;
     private property <bool> preparing: root.working && !root.live-track && root.pending-name != "";
@@ -269,7 +271,7 @@ export component Player inherits Window {
         }
         Label { x: root.left + 10px; y: 24px; height: 54px; font-size: 36px; font-weight: 750; width: 325px; text: root.device ? root.heading : root.group-id >= 0 ? root.group-title : root.titles[root.tab]; }
         Label { x: root.left + 12px; y: 81px; height: 26px; font-size: 16px; color: #ffffff88;
-            text: root.device ? (root.busy ? "正在载入…" : root.working ? "正在准备播放…" : root.summary) : root.loaded ? root.songs.length + (root.gallery ? (root.artist-grid ? " 位艺人" : " 张专辑") : " 首歌曲") : "Apple Music"; }
+            text: root.device ? (root.busy ? "正在载入…" : root.working ? "正在准备播放…" : root.priming ? "正在连接播放器，可继续浏览…" : root.summary) : root.loaded ? root.songs.length + (root.gallery ? (root.artist-grid ? " 位艺人" : " 张专辑") : " 首歌曲") : "Apple Music"; }
         Rectangle {
             x: parent.width - self.width - 36px; y: 38px; height: 49px; width: min(root.right-width * 0.45, 328px);
             background: #ffffff0f; border-radius: 26px; border-width: 1px; border-color: input.has-focus ? #ff5075 : #ffffff0b;
@@ -353,6 +355,14 @@ export component Player inherits Window {
             Rectangle { x: parent.width * 0.06; y: parent.height * 0.23 + 130px; width: 178px; height: 52px; border-radius: 27px; background: #ff426b;
                 Label { text: root.busy ? "正在连接…" : root.device ? "打开资料库" : "连接 Mac 音乐"; horizontal-alignment: center; font-weight: 650; }
                 TouchArea { mouse-cursor: pointer; clicked => { root.source("music"); } }
+            }
+            if root.can-prime && !root.busy: Rectangle {
+                x: parent.width * 0.06 + 192px; y: parent.height * 0.23 + 130px;
+                width: 194px; height: 52px; border-radius: 27px;
+                background: warm.pressed ? #ffffff42 : #ffffff20;
+                border-width: 1px; border-color: #ffffff38;
+                Label { text: "打开并预备播放器"; horizontal-alignment: center; font-weight: 600; }
+                warm := TouchArea { mouse-cursor: pointer; clicked => { root.remote("prime",0,""); } }
             }
             Rectangle { x: parent.width * 0.06; y: parent.height * 0.23 + 206px; width: 164px; height: 42px;
                 Label { text: root.device ? "登录与账户  ›" : "查看无声预览  ›"; font-size: 16px; color: #ffcedb; }

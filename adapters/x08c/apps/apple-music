@@ -2438,6 +2438,8 @@ def kiosk(fb, touch, run, mode, rear=None, seat=None):
             if not bus:return 15
             with contextlib.ExitStack() as kit:
                 catalog=runpy.run_path(str(CATALOG))['Library']()
+                if Path(__file__).name=='slint-kiosk':
+                    catalog.local_index=True
                 seat.catalog=kit.enter_context(contextlib.closing(catalog))
                 player=kit.enter_context(contextlib.closing(player_module().Player(bus)))
                 child=catalog.launch(command)

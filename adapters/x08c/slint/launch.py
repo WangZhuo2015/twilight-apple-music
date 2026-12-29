@@ -92,7 +92,16 @@ def run(args):
         if not args.review and not args.trace:
             # No browser, account or service channel is available in capture mode.
             sys.path.insert(0,str(Path(__file__).resolve().parent))
-            import music, keyboard, volume_control
+            import keyboard, volume_control
+            catalog=None
+            if executable.with_name('twilight-data').exists():
+                import slint_service as music
+                from catalog_pipe import start
+                catalog=start(executable,getattr(args,'api_credentials',None),
+                              Path('/run/x08-slint-catalog'))
+                stack.callback(catalog.close)
+            else:
+                import music
             from session import Session
             companion=executable.with_name('slint-kiosk')
             if companion.exists():
@@ -109,7 +118,7 @@ def run(args):
             stack.callback(peer.close)
             inherited.append(peer.fileno())
             env['TWILIGHT_MUSIC']=str(peer.fileno())
-            session=Session(parent,ForegroundMusic(lambda:session.focus(),levels=volume_control),keyboard.Keyboard())
+            session=Session(parent,ForegroundMusic(lambda:session.focus(),levels=volume_control),keyboard.Keyboard(),catalog)
             stack.callback(session.close)
         if args.trace:
             log=fd(args.trace,'xb')
@@ -165,5 +174,6 @@ if __name__=='__main__':
     cli.add_argument('--trace')
     cli.add_argument('--record',action='store_true')
     cli.add_argument('--review',action='store_true')
+    cli.add_argument('--api-credentials',type=Path)
     cli.add_argument('--seconds',type=int,default=0)
     run(cli.parse_args())

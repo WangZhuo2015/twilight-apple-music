@@ -292,6 +292,12 @@ impl Client {
         if let Some(e) = v["error"].as_str() {
             message(ui, s, e);
         }
+        if let Some(x) = v["canPrime"].as_bool() {
+            ui.set_can_prime(x);
+        }
+        if let Some(x) = v["priming"].as_bool() {
+            ui.set_priming(x);
+        }
         if let Some(x) = v["busy"].as_bool() {
             ui.set_busy(x);
         }
@@ -348,10 +354,15 @@ impl Client {
             ui.set_grid_position(0.);
             ui.set_heading(section(kind).into());
             let offset = num(&q["offset"]);
+            let origin = match title(&p["origin"]) {
+                "cache" => "本机缓存 · ",
+                "api" => "直连 · ",
+                _ => "",
+            };
             ui.set_summary(if self.rows.is_empty() {
-                "暂无内容".into()
+                format!("{origin}暂无内容").into()
             } else {
-                format!("第 {} – {} 项", offset + 1, offset + self.rows.len() as i32).into()
+                format!("{origin}第 {} – {} 项", offset + 1, offset + self.rows.len() as i32).into()
             });
             ui.set_has_back(v["back"] == true);
             ui.set_has_more(num(&p["more"]) > offset);

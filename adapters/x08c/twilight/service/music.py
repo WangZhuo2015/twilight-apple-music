@@ -18,6 +18,8 @@ import time
 
 DISPLAY = Path('/run/x08-display')
 KIOSK = Path(__file__).resolve().parents[1]/'bin/apple-music'
+if Path(__file__).name=='slint_service.py':
+    KIOSK=Path(__file__).resolve().with_name('slint-kiosk')
 _MODULE = KIOSK.with_name('apple_catalog.py')
 if not _MODULE.is_file() and KIOSK.parent.parent != Path('/x08/twilight'):
     # The source tree is laid out differently from the signed overlay.

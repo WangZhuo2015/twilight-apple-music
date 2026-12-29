@@ -26,7 +26,9 @@ def play_request(page,index):
     return data
 
 class Session:
-    def __init__(self,wire,music,keyboard):
+    def __init__(self,wire,music,keyboard,catalog=None):
+        self.data=catalog
+        self.binding=None
         self.wire,self.music,self.keyboard=wire,music,keyboard
         self.write=threading.Lock()
         self.end=threading.Event()
@@ -86,6 +88,8 @@ class Session:
         return checked(self.music.call('music.collection',args))
 
     def reset(self):
+        if self.data:self.data.request(None,op='clear')
+        self.binding=None
         self.page_id+=1
         self.queue_id+=1
         self.page=None
@@ -101,15 +105,20 @@ class Session:
         if revision!=self.revision:return
         self.emit(busy=True)
         try:
-            result=self.music.call('music.collection',query)
+            result=(self.data.request(self.music,op='list',query=query) if self.data
+                    else self.music.call('music.collection',query))
             if revision!=self.revision:return
             if result.get('code') in ('login','denied','subscription'):
                 self.reset()
             checked(result)
+            query={k:v for k,v in query.items() if k!='refresh'}
             if push and self.page:self.stack.append(self.page)
             if not push and not query.get('offset') and (not self.page or query!=self.page['query']):self.stack.clear()
             self.page_id+=1
             self.page=dict(query=query,rows=result.get('rows',[]),more=result.get('more',0),id=self.page_id)
+            if self.data:
+                self.page.update(origin=result['origin'],data_id=result['page'])
+                self.data.request(None,op='keep',pages=[p['data_id'] for p in [*self.stack,self.page]])
             # Retain navigation metadata. Evict old cover bytes independently
             # of page depth so long browsing sessions still have a back path.
             if len(self.stack)>4:
@@ -123,13 +132,15 @@ class Session:
         page=self.page
         self.emit(page=page,back=bool(self.stack))
         refs=list(dict.fromkeys(r['ref'] for r in page['rows'] if r.get('hasCover') and not r.get('cover')))
-        for i in range(0,len(refs),6):self.schedule('covers',self.thumbs,page,refs[i:i+6])
+        batch=2 if self.data and self.data.direct else 6
+        for i in range(0,len(refs),batch):self.schedule('covers',self.thumbs,page,refs[i:i+batch])
 
     def thumbs(self,page,refs):
         if self.page is not page:return
         for delay in (0,.35,.75):
             if self.end.wait(delay) or self.page is not page:return
-            result=self.music.call('music.collection',dict(kind='thumbs',refs=refs))
+            result=(self.data.request(self.music,op='thumbs',refs=refs) if self.data
+                    else self.music.call('music.collection',dict(kind='thumbs',refs=refs)))
             if result.get('code') not in ('starting','limited'):break
         covers=checked(result).get('covers',{})
         if self.page is not page or not covers:return
@@ -239,8 +250,11 @@ class Session:
                     self.track=track
                     self.queue={}
                 if different or status!=previous:
-                    self.emit(status={k:status.get(k) for k in ('generation','ref','title','artist','volume',
-                        'status','position','positionMs','length','canSeek','canNext','canPrevious','preview')})
+                    shown={k:status.get(k) for k in ('generation','ref','title','artist','volume',
+                        'status','position','positionMs','length','canSeek','canNext','canPrevious','preview')}
+                    binding=self.binding
+                    if binding and shown.get('ref')==binding[0]:shown['ref']=binding[1]
+                    self.emit(status=shown)
                     previous=status
                 if different and track:
                     self.schedule('detail',self.details,track)
@@ -249,20 +263,38 @@ class Session:
             self.wake.wait(.08 if self.selecting or self.switch_until>time.monotonic() or near_end else .25)
             self.wake.clear()
 
+    def prime(self,page,revision):
+        # Serialize with play. No setQueue, play command, or audio request.
+        if self.end.is_set() or revision!=self.revision or self.page is not page:return
+        self.emit(priming=True)
+        try:
+            result=self.data.request(self.music,op='prime',page=page['data_id'])
+            if result.get('code') in ('login','denied','subscription'):
+                self.reset()
+            if revision==self.revision:checked(result)
+        finally:
+            self.emit(priming=False)
+
     def catalog(self,op,value,revision):
         if revision!=self.revision:return
-        if op=='tab':self.load(dict(kind=KINDS[value]),revision)
+        if op=='prime' and self.data:
+            self.load(dict(kind='songs'),revision)
+            page=self.page
+            if revision==self.revision and page and page.get('origin') in ('cache','api') and page['rows']:
+                self.schedule('write',self.prime,page,revision)
+        elif op=='tab':self.load(dict(kind=KINDS[value]),revision)
         elif op=='search':
             term=value['term'].strip()
             if term:self.load(dict(kind=SEARCH[value['scope']],term=term),revision)
         elif op=='back' and self.stack:
+            self.page_id+=1
             self.page=self.stack.pop()
             self.emit(busy=False)
             self.show()
         elif self.page:
             if op=='more' and self.page['more']:
                 self.load(dict(self.page['query'],offset=self.page['more']),revision,True)
-            elif op=='refresh':self.load(self.page['query'],revision)
+            elif op=='refresh':self.load(dict(self.page['query'],refresh=True),revision)
             elif op=='child':
                 self.load(dict(kind='children',ref=value),revision,True)
 
@@ -280,10 +312,21 @@ class Session:
             return
         if op=='play':
             if track!=self.page_id:return
+            revision=self.revision
             self.selecting=True
             self.wake.set()
             self.emit(working=True)
-            try:self.collect(val)
+            try:
+                if self.data:
+                    bound=self.data.request(self.music,op='select',ref=val['ref'])
+                    if track!=self.page_id or revision!=self.revision or self.end.is_set():return
+                    if bound.get('code') in ('login','denied','subscription'):
+                        self.reset()
+                    command=checked(bound)['command']
+                    if command.get('kind') not in ('all','play'):raise ValueError()
+                    self.binding=(command['ref'],val['ref'])
+                    val=command
+                self.collect(val)
             finally:
                 self.selecting=False
                 self.emit(working=False)
@@ -334,7 +377,7 @@ class Session:
             self.revision+=1
             self.music.call('music.cancel',{})
             self.emit(busy=False)
-        elif op in ('tab','back','search','more','refresh','child'):
+        elif op in ('tab','back','search','more','refresh','child','prime'):
             self.revision+=1
             self.schedule('catalog',self.catalog,op,v,self.revision)
         elif op in ('pick','all'):
@@ -343,7 +386,9 @@ class Session:
             index=v['index']
             row=page['rows'][index]
             if row['type']!='songs' and op=='pick':self.route('child',row['ref'])
-            else:self.schedule('write',self.action,'play',play_request(page,index),self.page_id)
+            else:
+                request=dict(ref=row['ref']) if self.data else play_request(page,index)
+                self.schedule('write',self.action,'play',request,self.page_id)
         elif op=='jump':
             q=self.queue
             if q and q['id']==v['id']:self.schedule('write',self.action,op,q['rows'][v['index']],self.track)
@@ -365,6 +410,7 @@ class Session:
         self.end.set()
 
     def start(self):
+        if self.data:self.emit(canPrime=True)
         for target in (self.poll,self.receive):
             threading.Thread(target=target,daemon=True).start()
 
