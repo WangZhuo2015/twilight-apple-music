@@ -79,3 +79,7 @@ node_modules/
 **/x08-probe-id
 **/.ssh/
 **/.aws/
+
+# MusicKit application signing material and device grants
+*.p8
+*.musickit.json

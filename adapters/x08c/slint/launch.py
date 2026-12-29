@@ -82,6 +82,19 @@ def run(args):
         fb=fd('/dev/fb0','r+b')
         prior=os.pread(fb.fileno(),panel.SIZE,0)
         require(len(prior)==panel.SIZE,'short frame')
+        grant=getattr(args,'authorize_api',None)
+        if grant:
+            require(not (args.trace or args.review or args.record or args.api_credentials),'exclusive authorization')
+            sys.path.insert(0,str(Path(__file__).resolve().parent))
+            import slint_service as music, volume_control, music_grant
+            companion=executable.with_name('slint-kiosk')
+            info=companion.lstat()
+            require(companion==music.KIOSK and info.st_uid==0 and not info.st_mode&0o022
+                    and stat.S_ISREG(info.st_mode) and os.access(companion,os.X_OK),'untrusted kiosk')
+            require(not list(Path('/tmp').glob('music-*/audio')),'another player is active')
+            stack.callback(os.pwrite,fb.fileno(),prior,0)
+            music_grant.authorize(music,volume_control,grant)
+            return
         binary=fd(executable,'rb')
         if not (args.review or args.trace):retain_ui(stack,binary)
         env={'PATH':'/usr/bin:/bin','LANG':'C','TWILIGHT_PLANE':str(fb.fileno())}
@@ -175,5 +188,6 @@ if __name__=='__main__':
     cli.add_argument('--record',action='store_true')
     cli.add_argument('--review',action='store_true')
     cli.add_argument('--api-credentials',type=Path)
+    cli.add_argument('--authorize-api',type=Path)
     cli.add_argument('--seconds',type=int,default=0)
     run(cli.parse_args())

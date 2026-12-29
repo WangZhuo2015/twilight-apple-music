@@ -32,6 +32,8 @@ rustup target add aarch64-unknown-linux-musl
 
 ## 授权与缓存
 
+如需签发应用令牌并在音响本机授权，见 [MusicKit 授权步骤](AUTHORIZATION.md)。
+
 可选的 `--api-credentials` 接受存放于仓库外、由启动用户持有、权限 0600 的常规 JSON 文件路径。字段为两位小写地区代码 `storefront`、应用的 `developerToken` 和可选的 `musicUserToken`。请通过应用自己的 [Apple Music 授权流程](https://developer.apple.com/documentation/applemusicapi/user-authentication-for-musickit) 提供与播放器相同地区和账户的有效授权。不要把签名私钥下发到音响。切换授权文件需重启程序。直连仅使用进程内数据库。
 
 默认使用设备运行时目录中的私有 SQLite 数据库。仅保留已登录会话的列表展示字段、单向身份摘要、数字游标和缩略图。搜索词和搜索结果页不写入快照。库列表和图片最多 12 小时，历史 15 秒，其他页面 10 分钟。最多保留 96 页和 256 张小图。若退出时缩略图还没下载完，缓存页用占位图并保持浏览器关闭。可手动刷新获取缺失封面或更新资料库。缓存中有私人曲库名称，禁止提交或分享。

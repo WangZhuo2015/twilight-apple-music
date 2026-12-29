@@ -1463,6 +1463,7 @@ class TwilightSeat:
         self.channel=channel
         self.page=page
         self.native=page=='native'
+        self.grant=os.environ.pop('TWILIGHT_GRANT','') if page=='home' and Path(__file__).name=='slint-kiosk' else ''
         self.catalog=None
         self.generation=0
         self.track=None
@@ -1476,6 +1477,8 @@ class TwilightSeat:
         # Called after dropping privileges. Keep one policy throughout the
         # browser lifetime, including returns from the Tauri playback panel.
         if self.native:return lambda poll:PLAYER_URL
+        if re.fullmatch('[0-9a-f]{64}',self.grant):
+            return lambda poll:'http://127.0.0.1:43921/#'+self.grant
         self.direct=direct_library()
         if self.direct:return lambda poll:LIBRARY_URL
         return prepare_landing(self.page)

@@ -74,13 +74,18 @@ def _snapshot(packet):
     return state, generation
 
 
-def _spawn(page):
+def _spawn(page,grant=None):
+    options={}
+    if grant is not None:
+        if (page!='home' or KIOSK.name!='slint-kiosk' or not re.fullmatch('[0-9a-f]{64}',grant)):
+            raise ValueError('invalid grant')
+        options['env']=dict(os.environ,TWILIGHT_GRANT=grant)
     channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
         with peer:
             fd = peer.fileno()
             proc = subprocess.Popen([str(KIOSK), '--twilight', str(fd), page],
-                                    pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                                    pass_fds=(fd,), stdin=subprocess.DEVNULL, **options,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return channel, proc
     except Exception:
@@ -561,7 +566,8 @@ class Music:
             self._reap(1)
             if cancel.is_set():
                 return
-            self._channel, self._proc = _spawn(page)
+            nonce=getattr(self,'grant_nonce',None)
+            self._channel, self._proc = _spawn(page,nonce) if nonce else _spawn(page)
         elif page == 'library':
             # An existing tab can also take seconds to load the library.
             # Leave both planes with Tauri until the website is ready.
