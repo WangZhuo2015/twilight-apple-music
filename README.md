@@ -2,7 +2,7 @@
 
 面向触屏的第三方 Tauri 2 应用模块，负责资料库、队列、歌词、播放控制和 MusicKit 交互。页面通过宿主提供的 `call`、`on`、`go`、`edit` 和 `toast` 接口协作。入口为 [mount](twilight/web/music/index.js)，卸载时调用它返回的清理函数。WebView 不直接操作设备。
 
-[Alpine ARM64 媒体引擎](native/alpine/README.md) 可单独构建，支持未加密的本地 ALAC 队列。Apple Music 订阅播放仍走现有 MusicKit 会话。
+[Alpine ARM64 媒体引擎](native/alpine/README.md) 可单独构建，支持未加密的本地 ALAC 队列。[Rust 客户端](native/rust/README.md) 提供独立进程控制和原生播放条件检查。Apple Music 订阅播放仍走现有 MusicKit 会话。
 
 另有独立的 [Slint 原生前端](slint/README.md)，支持 Mac 音乐 App 控制、XML 浏览、ARM64 离屏测试和 [X08C 实屏客户端](adapters/x08c/slint/README.md)。两种前端可以分别构建。Slint 可选配 [Rust 目录服务](data/README.md)，支持本机曲库快照和 Apple Music API 直连。
 
