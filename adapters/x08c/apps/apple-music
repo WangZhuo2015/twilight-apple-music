@@ -1,0 +1,2539 @@
+#!/usr/bin/python3 -IB
+"""X08C local Apple Music web kiosk. No remote control or account handling."""
+import contextlib
+import importlib.util
+import json
+import mmap
+import re
+import runpy
+import os
+import pwd
+import select
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from functools import lru_cache
+from pathlib import Path
+
+W, H, BAR = 1280, 800, 64
+PW, PH = W, H - BAR
+FONT = '/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc'
+SOUND = (Path('/dev/snd/pcmC0D0p'), Path('/dev/snd/controlC0'), Path('/dev/snd/timer'))
+PROGRAMS = ('chromium', 'Xvfb', 'openbox', 'dbus-run-session', 'xauth', 'pulseaudio')
+URL = 'https://music.apple.com/'
+HOME = Path('/home/music')
+EVENT = struct.Struct('llHHi')
+HERE = Path(__file__).resolve().parent
+# Keep the kiosk and its matching toolbar in the same release. The board
+# helpers belong to R8 and are pinned when this overlay is installed.
+BOARD = Path('/x08/apps') if HERE == Path('/x08/twilight/bin') else HERE
+
+
+def prefers_home():
+    return (HOME/'.start-home').is_file()
+
+
+def remember_start(home):
+    # The web profile belongs to Chrome. This setting is an empty marker.
+    marker=HOME/'.start-home'
+    try:
+        if home:
+            if not marker.is_file():
+                with marker.open('xb'):pass
+        else:marker.unlink(missing_ok=True)
+    except OSError:return '未能保存启动页'
+    return '下次打开首页' if home else '下次打开搜索'
+
+
+def search_landing():
+    """Use Apple's public region redirect, without reading a browser cookie."""
+    import http.client
+    with contextlib.closing(http.client.HTTPSConnection('music.apple.com',timeout=1.5)) as client:
+        client.request('HEAD','/',headers={'Accept-Language':'zh-CN,zh;q=0.9'})
+        response=client.getresponse()
+        if response.status in (301,302,303,307,308):
+            # Never navigate to an arbitrary Location or carry over query data.
+            match=re.fullmatch(r'(?:https://music\.apple\.com)?/([a-z]{2})(?:/(?:new|browse)?)?',
+                               response.getheader('Location') or '')
+            if match:return URL+match[1]+'/search'
+    return URL
+
+
+def local_landing():
+    # Cache only the two-letter public storefront hint. Never store an Apple
+    # response, account identifier, search string, cookie or arbitrary URL.
+    cache=HOME/'.music-storefront'
+    try:
+        with os.fdopen(os.open(cache,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+            info=os.fstat(f.fileno())
+            if (stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and info.st_size==2 and
+                    0<=time.time()-info.st_mtime<86400):
+                region=f.read(3)
+                if re.fullmatch(b'[a-z]{2}',region):
+                    return URL+region.decode('ascii')+'/search'
+    except OSError:pass
+    site=search_landing()
+    match=re.fullmatch(re.escape(URL)+r'([a-z]{2})/search',site)
+    if not match:return URL
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=HOME,prefix='.store-',delete=False) as f:
+            tmp=Path(f.name)
+            f.write(match[1].encode('ascii'))
+        os.replace(tmp,cache)
+    except OSError:
+        if tmp:
+            with contextlib.suppress(OSError):tmp.unlink()
+    return site
+
+
+PAGES={'home':'','search':'search','library':'library/songs','listen':'home'}
+# This storefront-neutral Apple link lets the signed-in web app choose the
+# library. The language is independent of the storefront. Hard-loading /us/
+# on this network redirects to /cn before the browser can run the client.
+LIBRARY_URL=URL+'library/songs?l=zh-Hans'
+# Keep the visible sign-in route separate from the one private audio tab.
+# Loading a second song list competes with the user's first playback.
+PLAYER_URL=URL+'library/albums?l=zh-Hans'
+
+
+def direct_library():
+    """An explicit device preference, separate from Chrome and the IP hint."""
+    try:
+        st=(HOME/'.music-us-direct').lstat()
+        return (stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and
+                stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1 and st.st_size==0)
+    except OSError:
+        return False
+
+
+def official_page(page,site):
+    # Only the two-letter storefront from the public redirect is reusable.
+    if page=='home':return URL
+    match=re.fullmatch(re.escape(URL)+r'([a-z]{2})/search',site)
+    return URL+(match[1]+'/' if match else '')+PAGES[page]
+
+
+def prepare_landing(page=None):
+    # Overlap the one public HEAD with X11, audio and D-Bus startup. DNS and
+    # an unreachable network must never trap the user on the loading screen.
+    if page=='home' or (page is None and prefers_home()):return lambda poll:URL
+    import threading
+    done=threading.Event()
+    site=URL
+    def worker():
+        nonlocal site
+        try:
+            site=local_landing()
+            if page:site=official_page(page,site)
+        except Exception:pass  # optional hint, Chrome handles the fallback
+        finally:done.set()
+    def finish(poll):
+        deadline=time.monotonic()+.95
+        while not done.is_set():
+            poll()
+            left=deadline-time.monotonic()
+            if left<=0:return URL
+            done.wait(min(.025,left))
+        return site
+    try:threading.Thread(target=worker,daemon=True).start()
+    except RuntimeError:return lambda poll:URL
+    finish.resolved=done.is_set
+    return finish
+
+
+def startup_command(runtime,run,flags,official,landing,poll,worker):
+    """Only a cold region probe can overlap Chrome process startup.
+
+    The browser sees a read-only directory with two script-free HTML files.
+    Atomic replace ensures it sees either a complete redirect or its fallback.
+    No credentials or data from the HTTP response enter the directory.
+    """
+    build=runtime['command']
+    if not (official and landing and hasattr(landing,'resolved') and not landing.resolved()):
+        return build(run,flags,landing(poll) if landing else URL,official)
+    command=build(run,flags,URL,True)
+    if command[0]!='/usr/bin/bwrap' or '--' not in command or command[-1]!=URL:
+        return build(run,flags,landing(poll),True)
+    folder=run/'storefront'
+    def write(name,destination,delay=0):
+        html=('<!doctype html><meta name="referrer" content="no-referrer">'
+              '<meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;">'
+              f'<meta http-equiv="refresh" content="{delay};url={destination}">')
+        with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
+            tmp.write(html.encode('ascii'))
+        os.replace(tmp.name,folder/name)
+
+    def resolve():
+        try:
+            site=landing(lambda:None)
+            if not re.fullmatch(re.escape(URL)+r'(?:[a-z]{2}/)?(?:search|library/songs|home)',site):
+                site=URL
+            # A quick browser may already be waiting on the second hop.
+            write('ready.html',site)
+            write('index.html',site)
+        except OSError:
+            pass  # Return during startup or storage failure. Keep the default.
+    try:
+        folder.mkdir(mode=0o700)
+        write('ready.html',URL)
+        write('index.html','ready.html',1)
+        worker.submit(resolve)
+    except (OSError,RuntimeError,MemoryError):
+        return build(run,flags,landing(poll),True)
+    index=command.index('--')
+    command[index:index]=['--ro-bind',str(folder),'/run/music/storefront']
+    command[-1]='file:///run/music/storefront/index.html'
+    return command
+
+
+def online(routes):
+    for row in routes.splitlines():
+        f = row.split()
+        if len(f) >= 8 and f[0] != 'lo' and f[1] == f[7] == '00000000' and int(f[3], 16) & 1:
+            return True
+    return False
+
+
+def prepare_x11(user, folder=Path('/tmp/.X11-unix')):
+    """Prepare the common X socket directory *before* either Xvfb drops uid."""
+    if os.geteuid() or not user.pw_uid or not user.pw_gid:
+        raise PermissionError('X11 requires a root supervisor and a music user')
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    parent=os.open(folder.parent,flags)
+    try:
+        base=os.fstat(parent)
+        if base.st_uid or (base.st_mode & 0o022 and not base.st_mode & stat.S_ISVTX):
+            raise PermissionError('untrusted X11 parent')
+        try:os.mkdir(folder.name,0o1777,dir_fd=parent)
+        except FileExistsError:pass
+        fd=os.open(folder.name,flags,dir_fd=parent)
+        try:
+            info=os.fstat(fd)
+            if info.st_uid:
+                # Earlier GPU probes could let Xvfb create this directory as
+                # music on a clean /tmp. Never adopt another user's directory,
+                # a symlink, a directory containing sockets, or any file in it.
+                if (info.st_uid!=user.pw_uid or info.st_gid!=user.pw_gid or
+                        stat.S_IMODE(info.st_mode)!=0o1777 or os.listdir(fd)):
+                    raise PermissionError('unexpected X11 directory')
+                os.fchown(fd,0,0)
+            if stat.S_IMODE(os.fstat(fd).st_mode)!=0o1777:os.fchmod(fd,0o1777)
+            actual=os.stat(folder.name,dir_fd=parent,follow_symlinks=False)
+            if (not os.path.samestat(info,actual) or actual.st_uid or
+                    stat.S_IMODE(actual.st_mode)!=0o1777):
+                raise PermissionError('X11 directory changed')
+        finally:os.close(fd)
+    finally:os.close(parent)
+
+
+def touch_path():
+    panel=runpy.run_path(str(BOARD/'panel_layers.py'))
+    return panel['touch_path']()
+
+
+def check():
+    if not online(Path('/proc/net/route').read_text()):
+        return 11
+    if not all(p.is_char_device() for p in SOUND):
+        return 12
+    route = '/x08/apps/pcm-route'
+    if not os.access(route, os.X_OK) or subprocess.run([route, '--check'], stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=4).returncode:
+        return 12
+    if (not all(shutil.which(name) for name in PROGRAMS) or not Path(FONT).is_file()
+            or not all(importlib.util.find_spec(name) for name in ('PIL', 'Xlib'))):
+        return 13
+    try:
+        user = pwd.getpwnam('music')
+    except KeyError:
+        return 14
+    if not user.pw_uid or not user.pw_gid or Path(user.pw_dir) != HOME or HOME.is_symlink() or not HOME.is_dir() or HOME.stat().st_uid != user.pw_uid:
+        return 14
+    try:
+        if not all(Path(p).is_char_device() for p in ('/dev/fb0', touch_path())):
+            return 15
+    except OSError:return 15
+    if not os.geteuid():prepare_x11(user)
+    return 0
+
+
+def project(mode, x, y):
+    if mode & 1:
+        x, y = y, x
+    return (W - 1 - x if mode & 2 else x, H - 1 - y if mode & 4 else y)
+
+
+class Touch:
+    """Lock each scroll to its initial axis and the area under the first contact."""
+    def __init__(self, mode, device=None):
+        self.mode = mode
+        self.desktop_loading = False
+        self.x = self.y = 0
+        self.known = 0
+        self.down = self.ignore = self.drag = False
+        self.start = None
+        self.anchor = 0
+        self.horizontal = None
+        if device is not None:
+            self.restore(device)
+
+    def restore(self,device):
+        # evdev omits unchanged axes. A new reader can receive only BTN_TOUCH
+        # at the last position. Never treat missing coordinates as (0, 0).
+        import fcntl
+        try:
+            fd=device.fileno()
+            # Linux arm64 EVIOCGABS(ABS_X/Y) and EVIOCGKEY(96).
+            x,y=(struct.unpack('=6i',fcntl.ioctl(fd,0x80184540+axis,bytes(24)))[0]
+                 for axis in (0,1))
+            keys=fcntl.ioctl(fd,0x80604518,bytes(96))
+            self.ignore=bool(keys[330//8] & (1 << (330%8)))
+            px,py=project(self.mode,x,y)
+            if 0<=px<W and 0<=py<H:
+                self.x,self.y,self.known=x,y,3
+        except (OSError,ValueError,TypeError,struct.error,IndexError):
+            # Pipes and older input drivers must send both axes before a tap.
+            pass
+
+    def feed(self, kind, code, value, keyboard=False):
+        if (kind, code) == (1, 330):
+            self.down = bool(value)
+        elif (kind, code) == (3, 0):
+            self.x = value
+            self.known |= 1
+        elif (kind, code) == (3, 1):
+            self.y = value
+            self.known |= 2
+        elif (kind, code) == (0, 3):
+            self.start = None
+            self.ignore = True
+            self.known = 0
+        elif (kind, code) == (0, 0):
+            if not self.down:
+                point, self.start, self.ignore = self.start, None, False
+                if point and not self.drag:
+                    return point[0], point[1], 0
+                return None
+            x, y = project(self.mode, self.x, self.y)
+            if self.ignore or self.known!=3 or not (0 <= x < W and 0 <= y < H):
+                return None
+            if self.start is None:
+                self.start = x, y
+                self.horizontal = None
+                self.drag = False
+                return None
+            sx, sy = self.start
+            if abs(sx-x) > 22 or abs(sy-y) > 22:
+                self.drag = True
+            if sy < BAR or over_keys(keyboard,sy):
+                return None
+            if self.horizontal is None:
+                dx,dy=abs(sx-x),abs(sy-y)
+                if max(dx,dy)<44:return None
+                self.horizontal=dx>1.2*dy
+                self.anchor=sx if self.horizontal else sy
+            position=x if self.horizontal else y
+            if abs(position-self.anchor)>=44:
+                steps=max(-5,min(5,int((self.anchor-position)/44)))
+                self.anchor-=steps*44
+                return sx,sy,steps
+
+
+def xwd_layout(header):
+    # Xvfb writes a network-order XWD header and a native-order TrueColor image.
+    h = struct.unpack('>25I', header)
+    if h[1:8] != (7, 2, 24, PW, PH, 0, 0) or h[11:13] != (32, PW * 4):
+        raise ValueError('XWD dimensions')
+    fmt = {(0xff0000, 0xff00, 0xff): 'BGRX', (0xff, 0xff00, 0xff0000): 'RGBX'}
+    return h[0] + 12 * h[19], fmt[h[14:17]]
+
+
+TOOLBAR = [(0, 140, '返回暮光'), (140, 402, 'Apple Music'), (402, 515, '上一首'),
+           (515, 681, '播放 / 暂停'), (681, 794, '下一首'), (794, 898, '音量-'),
+           (898, 1002, '音量+'), (1002, 1090, '刷新'), (1090, 1170, '网页'), (1170, 1280, '键盘')]
+WEB_TOOLS = [TOOLBAR[0], (140, 242, '后退'), (242, 344, '前进'), (344, 424, '刷新'),
+             (424, 520, '缩小'), (520, 640, '原大小'), (640, 748, '放大'), (748, 866, '页首'),
+             (866, 968, 'Esc'), (968, 1090, '启动页'), (1090, 1170, '完成'), TOOLBAR[-1]]
+SEAT_TOOLS = [TOOLBAR[0], (140, 220, '后退'), (220, 300, '前进'), (300, 380, '刷新'),
+              (380, 460, '缩小'), (460, 566, '原大小'), (566, 646, '放大'), (646, 726, '页首'),
+              (726, 806, 'Esc'), (806, 968, '暂回桌面'), *WEB_TOOLS[-3:]]
+START_TOOLS = [TOOLBAR[0], (140, 450, '下次打开 Apple Music'), (450, 735, '搜索页'),
+               (735, 1020, '首页'), (1020, 1280, '取消')]
+WEB_KEYS = {'后退':('Left','Alt_L'), '前进':('Right','Alt_L'),
+            '缩小':('-','Control_L'), '放大':('=','Control_L'), '原大小':('0','Control_L'),
+            '页首':('Home','Control_L'), 'Esc':('Escape',None)}
+MEDIA = {'上一首': 0x1008FF16, '播放 / 暂停': 0x1008FF14, '下一首': 0x1008FF17}
+LOWER = ('1234567890-=', 'qwertyuiop[]', "asdfghjkl;'\\", 'zxcvbnm,./`@')
+UPPER = ('!@#$%^&*()_+', 'QWERTYUIOP{}', 'ASDFGHJKL:"|', 'ZXCVBNM<>?~@')
+EDIT = [(0,154,'Shift'),(154,324,'中文'),(324,478,'Tab'),(478,724,'空格'),
+        (724,904,'退格'),(904,1060,'回车'),(1060,1170,'换位'),(1170,1280,'收起')]
+KB = 5 * 64
+
+
+def key_top(kb):
+    # 0 hidden, 1/2 lower dock, 3/4 upper dock. Even modes are shifted.
+    return BAR if kb>2 else H-KB if kb else H
+
+
+def over_keys(kb,y):
+    return bool(kb) and key_top(kb)<=y<key_top(kb)+KB
+
+
+def key_at(x, y, kb):
+    row = (y-key_top(kb))//64
+    if row==4:return next(label for a,b,label in EDIT if a<=x<b)
+    keys = (LOWER if kb%2 else UPPER)[row]
+    return keys[x * len(keys) // W]
+
+
+def strip(rows, font, selected=None):
+    """Render the fixed 64 px controls in the same cells dispatch() uses."""
+    from PIL import Image, ImageDraw
+    ui=player_module()
+    out=Image.new('RGB',(W,BAR*len(rows)),ui.SURFACE)
+    d=ImageDraw.Draw(out)
+    board=len(rows)>1
+    if board:
+        # Keep the letters generous and reserve the original fifth row for
+        # commands. Empty gutters remain tappable parts of the adjacent keys.
+        chars=ui.latin(30) or font.font_variant(size=30)
+    for j,buttons in enumerate(rows):
+        y=j*BAR+BAR//2
+        for a,b,label in buttons:
+            x=(a+b)//2
+            if board:
+                color=ui.WHITE
+                key=ui.RAISED
+                if label=='回车' or label==selected:
+                    key,color=ui.MINT,ui.INK
+                elif label in ('中文','换位','收起'):
+                    color=ui.ICE
+                elif j==4:
+                    key=ui.DIVIDER
+                ui.surface(out,x,y,b-a-8,56,key,10)
+                d.text((x,y),label,anchor='mm',font=chars if j<4 else font,fill=color)
+                continue
+
+            if (a,b)==TOOLBAR[1][:2]:
+                # Reserved for the dynamic panel title or transient feedback.
+                continue
+            if label=='返回暮光':
+                d.text((x,y),'退出音乐',anchor='mm',font=font,fill=ui.WHITE)
+                d.rectangle((b-2,16,b-1,48),ui.DIVIDER)
+            elif label in MEDIA:
+                if label=='播放 / 暂停':
+                    ui.surface(out,x,y,112,50,ui.PINK)
+                    ui.icon(out,x,y,label,32,ui.INK)
+                else:ui.icon(out,x,y,label,36,ui.WHITE)
+            elif label in ('音量-','音量+','刷新','后退','前进'):
+                if label=='音量-' or (label=='刷新' and buttons is TOOLBAR):
+                    d.line((a,16,a,48),ui.DIVIDER,2)
+                ui.icon(out,x,y,label,36,ui.ICE if label.startswith('音量') else ui.WHITE)
+            elif label=='键盘':
+                ui.icon(out,x-29,y,'keyboard',32,ui.ICE)
+                d.text((x+18,y),label,anchor='mm',font=font,fill=ui.ICE)
+            elif label in ('搜索页','首页'):
+                if label==selected:
+                    ui.surface(out,x,y,b-a-32,50,ui.RAISED)
+                    ui.icon(out,x-round(font.getlength(label)/2)-15,y,'check',26,ui.MINT)
+                d.text((x,y),label,font=font,anchor='mm',fill=ui.MINT if label==selected else ui.WHITE)
+            else:
+                color=ui.WHITE
+                if label in ('完成','暂回桌面'):color=ui.MINT
+                elif label=='网页':color=ui.ICE
+                elif label=='下次打开 Apple Music':color=ui.MUTED
+                d.text((x,y),label,anchor='mm',font=font,fill=color)
+    return out
+
+
+@lru_cache(maxsize=1)
+def _toolbar_base(font):
+    return strip([TOOLBAR],font)
+
+
+def toolbar(font, status):
+    from PIL import ImageDraw
+    ui=player_module()
+    bar=_toolbar_base(font).copy()
+    d=ImageDraw.Draw(bar)
+    a,b,_=TOOLBAR[1]
+    x,y=(a+b)//2,BAR//2
+    if status.startswith('播放面板'):
+        ui.surface(bar,x,y,b-a-28,50,ui.RAISED)
+        ui.icon(bar,x-74,y,'Playing',32,ui.PINK)
+        d.text((x+2,y),'播放面板',anchor='mm',font=font,fill=ui.WHITE)
+        ui.icon(bar,x+74,y,'前进',24,ui.MUTED)
+    elif status=='Apple Music':
+        ui.icon(bar,x-85,y,'note',30,ui.PINK)
+        d.text((x+17,y),status,anchor='mm',font=ui.latin(24) or font,fill=ui.WHITE)
+    else:
+        color=ui.MINT if status.startswith(('音量 ','下次打开','已','正在')) else ui.PEACH
+        if status.startswith(('Chrome','Chromium')):color=ui.ICE
+        f=font if font.getlength(status)<=b-a-14 else font.font_variant(size=20)
+        d.text((x,y),ui.shorten(status,f,b-a-14),anchor='mm',font=f,fill=color)
+    bar.info['x08_status']=status
+    return bar
+
+
+def overlays(font,status='Apple Music'):
+    def board(rows):
+        # key_at uses floor(x * n / W), so each cell starts at ceil(i * W / n).
+        keys=[]
+        for row in rows:
+            n=len(row)
+            keys.append([((i*W+n-1)//n,((i+1)*W+n-1)//n,label) for i,label in enumerate(row)])
+        return strip(keys+[EDIT],font,'Shift' if rows is UPPER else None)
+    return toolbar(font,status),board(LOWER),board(UPPER)
+
+
+def loading_view(text,font):
+    """Standalone and retry splash. Only the existing exit target is active."""
+    from PIL import ImageDraw
+    ui=player_module()
+    wait=ui.sky(PW,PH,40)
+    pen=ImageDraw.Draw(wait)
+    cx,cy=PW//2,PH//2
+    ui.icon(wait,cx,cy-122,'note',96,ui.PINK)
+    pen.text((cx,cy-27),'Apple Music',anchor='mm',font=ui.latin(44) or font.font_variant(size=44),fill=ui.WHITE)
+    f=font.font_variant(size=28)
+    pen.text((cx,cy+47),ui.shorten(text,f,PW-140),anchor='mm',font=f,fill=ui.WHITE)
+    return wait,strip([[TOOLBAR[0]]],font)
+
+
+def compose(im, ui, keyboard):
+    from PIL import Image
+    screen = Image.new('RGB', (W, H))
+    screen.paste(ui[0])
+    screen.paste(im, (0, BAR))
+    if keyboard:
+        screen.paste(ui[1 if keyboard%2 else 2], (0, key_top(keyboard)))
+    rotate=rotator()
+    if rotate:
+        data=rotate(screen)
+        if data is not None:return data
+    return screen.transpose(Image.Transpose.ROTATE_90).convert('RGBA').tobytes()
+
+
+def dispatch(x, y, kb, click, key, action, tools=False, prefer_top=False, web_tools=WEB_TOOLS):
+    if y < BAR:
+        row=START_TOOLS if tools=='start' else web_tools if tools else TOOLBAR
+        text = next(s for a, b, s in row if a <= x < b)
+        if text=='下次打开 Apple Music':return kb
+        if text == '返回暮光':
+            return -1
+        if text == '键盘':
+            return 0 if kb else 3 if prefer_top else 1
+        action(text)
+    elif over_keys(kb,y):
+        text = key_at(x, y, kb)
+        if text == '中文':
+            action(text)
+            return 0
+        if text == 'Shift':
+            return kb+1 if kb%2 else kb-1
+        if text == '换位':
+            return kb-2 if kb>2 else kb+2
+        if text == '收起':
+            return 0
+        key({'空格': ' ', '退格': 'BackSpace', '回车': 'Return'}.get(text, text))
+    else:
+        click(x, y - BAR, 1)
+    return kb
+
+
+class MasterVolume:
+    """Only the unprivileged kiosk may talk to its own private Pulse server."""
+    def __init__(self,run,read=None):
+        import threading
+        self.run=run
+        self.last=None
+        self.stop=threading.Event()
+        self.thread=threading.Thread(target=self.follow,name='music-level',daemon=True)
+        if read is None:
+            # The kiosk runs with -I: resolve only our installed sibling.
+            spec=importlib.util.spec_from_file_location('volume_control',BOARD/'volume_control.py')
+            module=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            read=module.status
+        self.read=read
+
+    def private(self):
+        uid,gid=os.geteuid(),os.getegid()
+        if not uid or not gid or os.getuid()!=uid or os.getgid()!=gid:return False
+        user=pwd.getpwnam('music')
+        if (uid,gid)!=(user.pw_uid,user.pw_gid) or set(os.getgroups())-{gid}:return False
+        endpoint=self.run/'audio'
+        if (self.run.parent!=Path('/tmp') or
+                os.environ.get('XDG_RUNTIME_DIR')!=str(self.run) or
+                os.environ.get('PULSE_SERVER')!='unix:'+str(endpoint)):return False
+        parent=self.run.lstat()
+        sock=endpoint.lstat()
+        return (stat.S_ISDIR(parent.st_mode) and parent.st_uid==uid and not parent.st_mode&0o077
+                and stat.S_ISSOCK(sock.st_mode) and sock.st_uid==uid)
+
+    def sync(self):
+        level=self.read()
+        if type(level) is not int or not 0<=level<=100:return False
+        if level==self.last:return True
+        try:
+            if not self.private():return False
+            # A decimal with no suffix is a linear amplitude factor in pactl.
+            # Touch only the mono filter, never the ALSA device or PA mixer.
+            subprocess.run(['/usr/bin/pactl','--server=unix:'+str(self.run/'audio'),
+                            'set-sink-volume','x08_mono',f'{level/100:.2f}'],
+                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,timeout=.65,check=True)
+        except (KeyError,OSError,subprocess.SubprocessError):return False
+        self.last=level
+        return True
+
+    def follow(self):
+        while not self.stop.wait(.075):
+            if not self.sync():self.stop.wait(.25)
+
+    def start(self):
+        # Set the ceiling before opening the browser, even for a new stream.
+        if not self.sync():return False
+        self.thread.start()
+        return True
+
+    def close(self):
+        self.stop.set()
+        if self.thread.is_alive():self.thread.join(.8)
+
+
+def stream_volume(delta=None,absolute=None):
+    # Only adjust active streams on our private server. Do not change the board's PA gain.
+    def pulse(*args):
+        return subprocess.run(['pactl', *args], check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, timeout=1).stdout
+    try:
+        streams = json.loads(pulse('--format=json', 'list', 'sink-inputs'))
+        changed = []
+        for stream in streams:
+            # The mono-to-DAC bridge is itself a sink input. Never attenuate
+            # this internal route a second time or treat it as a browser.
+            if stream.get('client') is None:continue
+            levels = [v['value'] for v in stream['volume'].values()]
+            target = max(0, min(100, round(max(levels)*100/65536)+(delta or 0)))
+            if absolute is not None:target=max(0,min(100,absolute))
+            if delta is not None or absolute is not None:
+                pulse('set-sink-input-volume', str(int(stream['index'])), str(target)+'%')
+            changed.append(target)
+        return max(changed) if changed else None
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return -1
+
+
+def software_volume(delta):
+    level=stream_volume(delta)
+    if level is None:return '尚无播放音轨'
+    return '音量 '+str(level)+'%' if level>=0 else '请用网页音量'
+
+
+def capability(data, version):
+    v = re.search(r'Chrome/(\d+)', str(data.get('browser', '')))
+    if not v or v[1] != version:
+        return '订阅播放未验证'
+    if data.get('aacCanPlay') == 'unsupported' or data.get('aacMSE') is False:
+        return '缺少 AAC 支持'
+    if data.get('widevineAAC') in ('NotSupportedError', 'no-api'):
+        return '订阅播放可能受限'
+    if data.get('widevineAAC') != 'configuration-accepted':
+        return '订阅播放未验证'
+    return 'Apple Music'
+
+
+def support():
+    try:
+        file = Path('/x08/apple-support.json')
+        info = file.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022 or info.st_size > 4096:
+            return '订阅播放未验证'
+        data = json.loads(file.read_text())
+        version = subprocess.run(['chromium', '--version'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 check=True, text=True, timeout=3).stdout
+        return capability(data, re.search(r'Chromium (\d+)', version)[1])
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        return '订阅播放未验证'
+
+
+@lru_cache(maxsize=1)
+def rotator():
+    import ctypes as c
+    try:
+        fn=c.CDLL(str(BOARD/'muse-blit.so')).muse_rotate_image
+    except (OSError,AttributeError):
+        return None
+    fn.argtypes=(c.c_void_p,c.c_size_t,c.c_char_p,c.c_size_t,c.c_int,c.c_int,c.c_int)
+    fn.restype=c.c_int
+    def rotate(im):
+        raw=im.tobytes('raw','RGBA')
+        out=bytearray(len(raw))
+        ptr=(c.c_uint32*(im.width*im.height)).from_buffer(out)
+        if fn(ptr,len(out),raw,len(raw),im.width,im.height,im.mode=='RGB')==0:
+            return out
+    return rotate
+
+
+def paint(panel, image, x, y):
+    """Rotate one logical rectangle into the 800 x 1280 ABGR scanout."""
+    from PIL import Image
+    if x<0 or y<0 or image.width+x>W or image.height+y>H:
+        raise ValueError('rectangle outside panel')
+    rotate=rotator()
+    pixels=rotate(image) if rotate and image.mode in ('RGB','RGBA') else None
+    if pixels is None:
+        pixels=image.transpose(Image.Transpose.ROTATE_90).convert('RGBA').tobytes()
+    offset = ((W-x-image.width)*H+y)*4
+    if image.height==H:
+        panel[offset:offset+len(pixels)]=pixels
+        return len(pixels)
+    pixels=memoryview(pixels)
+    stride = image.height*4
+    for i in range(0, len(pixels), stride):
+        panel[offset:offset+stride] = pixels[i:i+stride]
+        offset += H*4
+    return len(pixels)
+
+
+def open_frame(run):
+    # The XWD header remains constant, the pixels following it are live.
+    # BufferedReader prefetches ~25 stale rows when reading the header.
+    return (run / 'Xvfb_screen0').open('rb', buffering=0)
+
+
+@lru_cache(maxsize=1)
+def native_scan(path):
+    """Load the optional board blitter after dropping to the music user."""
+    import ctypes as c
+    try:
+        lib=c.CDLL(str(path.resolve()))
+        fn=lib.x08_band
+    except (OSError,AttributeError):
+        return None
+    fn.argtypes=(c.c_void_p,c.c_size_t,c.c_void_p,c.c_void_p,c.c_size_t,c.c_int,c.c_int)
+    partial=getattr(lib,'x08_rows',None)
+    if partial:
+        partial.argtypes=fn.argtypes+(c.c_int,c.c_int)
+        partial.restype=c.c_int
+    band_type=c.c_uint32*(PW*32)
+    def ptr(block):
+        return band_type.from_buffer(block) if isinstance(block,bytearray) else block
+    fn.restype=c.c_int
+    def blit(panel,raw,old,y,fmt,span=None):
+        if (len(panel)!=W*H*4 or len(raw)!=PW*32*4 or fmt not in ('RGBX','BGRX')
+                or (old is not None and len(old)!=len(raw)) or y not in range(0,PH,32)):
+            raise ValueError('bad scanout band')
+        target=(c.c_uint32*(W*H)).from_buffer(panel)
+        if span is None:
+            count=fn(target,W*H*4,ptr(raw),ptr(old),len(raw),y,fmt=='BGRX')
+        else:
+            first,last=span
+            if not partial or not 0<=first<last<=32 or first%4 or last%4:
+                raise ValueError('bad scanout range')
+            count=partial(target,W*H*4,ptr(raw),ptr(old),len(raw),y,fmt=='BGRX',first,last)
+        if count<0:raise ValueError('bad scanout layout')
+        return count
+    blit.partial=bool(partial)
+    mapped=getattr(lib,'x08_mapped',None)
+    if mapped:
+        mapped.argtypes=(c.c_void_p,c.c_size_t,c.c_void_p,c.c_size_t,c.c_void_p,c.c_size_t,
+                         c.c_int,c.c_int,c.c_int,c.c_int,c.c_int)
+        mapped.restype=c.c_int
+
+        def map_xwd(frame,offset):
+            # Only the private fixed-size Xvfb surface is live. Buffered files
+            # and instrumentation wrappers keep the seek/readinto ABI.
+            import io
+            if type(frame) is not io.FileIO or offset%4 or offset<100:return None
+            size=PW*PH*4
+            total=offset+size
+            try:
+                attrs=os.fstat(frame.fileno())
+                if not stat.S_ISREG(attrs.st_mode) or attrs.st_size!=total:return None
+                # ctypes.from_buffer requires writable memory, but the XWD is
+                # read-only. Use mmap(2) with a shared, read-only mapping. A
+                # private mapping can miss Xvfb updates on copy-on-write OSes.
+                import weakref
+                libc=c.CDLL(None)
+                reserve,release=libc.mmap,libc.munmap
+                reserve.argtypes=(c.c_void_p,c.c_size_t,c.c_int,c.c_int,c.c_int,c.c_int64)
+                reserve.restype=c.c_void_p
+                release.argtypes=(c.c_void_p,c.c_size_t)
+                base=reserve(None,total,mmap.PROT_READ,mmap.MAP_SHARED,frame.fileno(),0)
+                if base is None or base==c.c_void_p(-1).value:return None
+                source=c.c_void_p(base+offset)
+                weakref.finalize(source,release,base,total)
+            except (OSError,ValueError,AttributeError,OverflowError):
+                return None
+
+            def begin(panel,fmt):
+                if os.fstat(frame.fileno()).st_size!=total:
+                    raise OSError('short framebuffer')
+                if len(panel)!=W*H*4 or fmt not in ('RGBX','BGRX'):
+                    raise ValueError('bad scanout layout')
+                target=(c.c_uint32*(W*H)).from_buffer(panel)
+                def scan_band(snapshot,y,span,fresh):
+                    first,last=span or (0,32)
+                    if len(snapshot)!=PW*32*4 or not isinstance(snapshot,bytearray):
+                        raise ValueError('bad scanout snapshot')
+                    count=mapped(target,W*H*4,source,size,ptr(snapshot),len(snapshot),
+                                 y,fmt=='BGRX',first,last,fresh)
+                    if count<0:raise ValueError('bad scanout range')
+                    return count
+                return scan_band
+            return begin
+        blit.map_xwd=map_xwd
+    return blit
+
+
+class DirtyBands(set):
+    """Keep set membership for older scanout clients and optional row bounds."""
+    def __init__(self):
+        super().__init__()
+        self.spans={}
+
+
+def dirty_bands(rectangles):
+    """XFixes rectangles are in root-window coordinates without the toolbar."""
+    if not rectangles or len(rectangles)%8 or len(rectangles)>8192:
+        return None
+    result=DirtyBands()
+    for x,y,w,h in struct.iter_unpack('=hhHH',rectangles):
+        if x<0 or y<0 or not w or not h or x+w>PW or y+h>PH:
+            return None
+        for band in range(y//32*32,y+h,32):
+            if band in result and band not in result.spans:continue
+            result.add(band)
+            lo,hi=result.spans.get(band,(32,0))
+            lo=min(lo,max(0,y-band)//4*4)
+            hi=max(hi,min(32,y+h-band+3)//4*4)
+            # Larger damage is cheaper with a full read and buffer swap.
+            if hi-lo<=16:result.spans[band]=(lo,hi)
+            else:result.spans.pop(band,None)
+    return result
+
+
+def region_reader(client,handle):
+    # Python Xlib omits the XFixes v2 region requests. A single empty region
+    # lives on this private display connection and dies with it. FetchRegion
+    # is also a barrier for DamageSubtract, replacing a separate round trip.
+    from Xlib.protocol import rq
+    if not client.has_extension('XFIXES') or client.xfixes_query_version().major_version<2:
+        return None
+    class CreateRegion(rq.Request):
+        _request=rq.Struct(rq.Card8('opcode'),rq.Opcode(5),rq.RequestLength(),rq.Card32('region'))
+    class FetchRegion(rq.ReplyRequest):
+        _request=rq.Struct(rq.Card8('opcode'),rq.Opcode(19),rq.RequestLength(),rq.Card32('region'))
+        _reply=rq.Struct(rq.ReplyCode(),rq.Pad(1),rq.Card16('sequence_number'),rq.ReplyLength(),
+                         rq.Pad(24),rq.Binary('rectangles',pad=0))
+    conn=client.display
+    region=conn.allocate_resource_id()
+    args=dict(display=conn,opcode=conn.get_extension_major('XFIXES'),region=region)
+    CreateRegion(**args)
+    if FetchRegion(**args).rectangles:return None
+    def take():
+        # Capture ALL changes accumulated up to the subtraction, including
+        # changes between the initial notification and this request.
+        client.damage_subtract(handle,parts=region)
+        return dirty_bands(FetchRegion(**args).rectangles)
+    return take
+
+
+class DamageWatch:
+    """Coalesce drawing into one notification. Periodically check for missed updates."""
+    def __init__(self):
+        self.client=None
+        self.take=self.rows=None
+        self.check_at=0
+        try:
+            from Xlib.display import Display
+            from Xlib.ext.damage import DamageReportNonEmpty
+            # Keep this queue independent of the one-shot clipboard selection.
+            self.client=Display()
+            if not self.client.has_extension('DAMAGE'):
+                self.close()
+                return
+            self.client.damage_query_version()
+            self.handle=self.client.screen().root.damage_create(DamageReportNonEmpty)
+            self.client.sync()
+            if not self.pending():
+                self.close()
+            else:
+                with contextlib.suppress(Exception):
+                    self.take=region_reader(self.client,self.handle)
+        except Exception:
+            self.close()
+
+    def close(self):
+        self.take=self.rows=None
+        client,self.client=self.client,None
+        if client is not None:
+            with contextlib.suppress(Exception):client.close()
+
+    def pending(self):
+        changed=False
+        while self.client.pending_events():
+            event=self.client.next_event()
+            if getattr(event,'damage',None)==self.handle:changed=True
+        return changed
+
+    def due(self,now,force=False):
+        self.rows=None
+        if self.client is None:return True
+        try:
+            if not self.pending() and not force and now<self.check_at:return False
+            # Re-arm BEFORE reading XWD. A draw during scan must wake the next pass.
+            if self.take and not force and now<self.check_at:
+                try:
+                    self.rows=self.take()
+                    return True
+                except Exception:
+                    self.take=None
+            self.client.damage_subtract(self.handle)
+            self.client.sync()
+            self.check_at=now+2
+        except Exception:
+            self.close()
+        return True
+
+    def unchanged(self):
+        """Only called before a forced update. Leave periodic recovery armed."""
+        if self.client is None:return False
+        try:
+            self.client.sync()
+            return not self.pending()
+        except Exception:
+            self.close()
+            return False
+
+
+def rear_plane(stack, restore=True):
+    """The launcher owns the display lock. Restore OVL1 even on a failed child."""
+    try:
+        layers = runpy.run_path(str(BOARD/'panel_layers.py'))
+        if not layers['available']():
+            return None
+        with open('/dev/fb1', 'r+b', buffering=0) as back:
+            if restore:
+                original = os.pread(back.fileno(), W*H*4, 0)
+                if len(original) != W*H*4:
+                    return None
+            rear = stack.enter_context(mmap.mmap(back.fileno(), W*H*4, access=mmap.ACCESS_WRITE))
+        if restore:stack.callback(rear.__setitem__, slice(None), original)
+        return rear
+    except (OSError, ValueError, ImportError):
+        return None
+
+
+def reveal(panel, y, bottom):
+    """Clear only the opaque foreground that covered the now current web pixels."""
+    line = bytes((bottom-y)*4)
+    with memoryview(panel) as dest:
+        for start in range(y*4, W*H*4, H*4):
+            dest[start:start+len(line)] = line
+    return len(line)*W
+
+
+class Scanout:
+    """Compare raw XWD bands. Convert only changed bands, skipping pixels under the keyboard."""
+    def __init__(self, panel, frame, ui, rear=None):
+        self.panel, self.frame, self.ui = panel, frame, ui
+        self.offset, self.fmt = xwd_layout(frame.read(100))
+        self.layered = rear is not None
+        self.web = rear if self.layered else panel
+        if self.layered:
+            # OVL1 expects BGRA and OVL2 expects RGBA. Swap the source
+            # interpretation once for both the NEON and Pillow blitters.
+            self.fmt = 'RGBX' if self.fmt == 'BGRX' else 'BGRX'
+        self.keyboard, self.bar = None, None
+        self.covered = None
+        self.scanned = False
+        self.bands = {}
+        self.spare = None
+        self.readinto = getattr(frame,'readinto',None)
+        self.native = native_scan(BOARD/'apple-scan.so')
+        self._mapped_native = self._direct = None
+        self._worker = None
+
+    def _mapped_scan(self, direct, rows, spans, start, end):
+        # Each band owns disjoint pixels and a private previous-frame snapshot.
+        # Only the native blitter runs concurrently. Wait for both parts before
+        # acknowledging the frame or uncovering the native keyboard overlay.
+        jobs = []
+        for y in range(start,end,32):
+            old = self.bands.get(y)
+            if rows is not None and y not in rows and old is not None:
+                continue
+            span = spans.get(y) if spans and self.readinto and isinstance(old,bytearray) else None
+            snapshot = old if isinstance(old,bytearray) else (
+                bytearray(PW*32*4) if old is None else bytearray(old))
+            jobs.append((snapshot,y,span,old is None))
+
+        def scan(part):
+            return sum(direct(*args) for args in part)
+
+        done = None
+        if len(jobs) >= 8 and self._worker is not False and (os.cpu_count() or 1) >= 3:
+            from concurrent.futures import ThreadPoolExecutor
+            mid = len(jobs) // 2
+            try:
+                if self._worker is None:
+                    self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='x08-copy')
+                done = self._worker.submit(scan, jobs[:mid])
+            except (RuntimeError, OSError, MemoryError):
+                # If creating a worker fails, keep rendering on the UI thread.
+                if self._worker:
+                    self._worker.shutdown(wait=True, cancel_futures=True)
+                self._worker = False
+        if done is None:
+            result = scan(jobs)
+        else:
+            try:
+                result = scan(jobs[mid:])
+            finally:
+                other = done.result()
+            result += other
+        for snapshot,y,_,_ in jobs:
+            self.bands[y] = snapshot
+        return result
+
+    def resume(self):
+        self.bar = self.keyboard = None
+        if not self.layered:
+            self.bands.clear()
+
+    def reclaim(self):
+        # Desktop and camera may have replaced *both* planes, even when
+        # Xvfb did not report any damage while the web page was parked.
+        self.resume()
+        self.covered = None
+        self.bands.clear()
+
+    def present(self, bar, kb, watch, now, force):
+        self.scanned=False
+        # A keyboard may have hidden damage that was already acknowledged.
+        # Always scan on first exposure or when opening up a larger area.
+        if (force and self.layered and watch and self.covered is not None
+                and (not self.covered or key_top(kb)==key_top(self.covered))
+                and (self.keyboard != kb or self.bar is not bar)
+                and watch.unchanged()):
+            return self.refresh(bar, kb, scan=False)
+        if watch is None or watch.due(now, force):
+            self.scanned=True
+            rows=getattr(watch,'rows',None)
+            if force or self.covered is None or self.keyboard!=kb:rows=None
+            return self.refresh(bar, kb, rows=rows)
+        return 0
+
+    def refresh(self, bar, kb, scan=True, rows=None):
+        from PIL import Image, ImageChops
+        writes = 0
+        previous = self.keyboard
+        start,end=(KB,PH) if kb>2 else (0,key_top(kb)-BAR)
+        if self.bar is not bar:
+            writes += paint(self.panel, bar, 0, 0)
+            self.bar = bar
+        if kb != self.keyboard:
+            if kb:
+                writes += paint(self.panel, self.ui[1 if kb%2 else 2], 0, key_top(kb))
+            self.keyboard = kb
+            if not self.layered:
+                for y in list(self.bands):
+                    if not start<=y<end:
+                        del self.bands[y]
+        if scan:
+            self.covered = kb
+            cursor=None
+            spans=getattr(rows,'spans',None) if getattr(self.native,'partial',False) else None
+            if self.native is not self._mapped_native:
+                self._mapped_native=self.native
+                mapper=getattr(self.native,'map_xwd',None)
+                self._direct=mapper(self.frame,self.offset) if mapper else None
+            direct=self._direct(self.web,self.fmt) if self._direct else None
+            if direct:
+                writes+=self._mapped_scan(direct,rows,spans,start,end)
+                scan=False
+        # 32 rows fit the 736-pixel view as well as the 416-pixel exposed area.
+        for y in range(start,end if scan else start,32):
+            if rows is not None and y not in rows and y in self.bands:continue
+            old = self.bands.get(y)
+            span=spans.get(y) if spans and self.readinto and isinstance(old,bytearray) else None
+            if span:
+                first,last=span
+                if cursor!=y+first:self.frame.seek(self.offset+(y+first)*PW*4)
+                if self.spare is None:self.spare=bytearray(PW*32*4)
+                lo,hi=first*PW*4,last*PW*4
+                with memoryview(self.spare)[lo:hi] as region:
+                    if self.readinto(region)!=len(region):raise OSError('short framebuffer')
+                    writes+=self.native(self.web,self.spare,old,y,self.fmt,span)
+                    # Commit only rows actually scanned. The rest of the
+                    # spare belongs to another band and may be stale.
+                    memoryview(old)[lo:hi]=region
+                cursor=y+last
+                continue
+            if cursor!=y:self.frame.seek(self.offset+y*PW*4)
+            # A spare band lets FileIO fill existing pages directly. Keep the
+            # previous snapshot intact until a complete replacement is ready.
+            if self.native and self.readinto:
+                raw=self.spare if self.spare is not None else bytearray(PW*32*4)
+                if self.readinto(raw)!=len(raw):raise OSError('short framebuffer')
+                self.spare=old if isinstance(old,bytearray) else None
+            else:
+                raw=self.frame.read(PW*32*4)
+                if len(raw)!=PW*32*4:raise OSError('short framebuffer')
+            cursor=y+32
+            if not self.native and old == raw:
+                continue
+            self.bands[y] = raw
+            if self.native:
+                writes += self.native(self.web,raw,old,y,self.fmt)
+                continue
+            image = Image.frombytes('RGB', (PW, 32), raw, 'raw', self.fmt)
+            if old is None:
+                writes += paint(self.web, image, 0, y+BAR)
+                continue
+            before = Image.frombytes('RGB', (PW, 32), old, 'raw', self.fmt)
+            rect = ImageChops.difference(before, image).getbbox()
+            if rect:
+                writes += paint(self.web, image.crop(rect), rect[0], rect[1]+y+BAR)
+        if self.layered:
+            if previous is None:
+                writes += reveal(self.panel,BAR+start,BAR+end)
+            elif previous and key_top(previous)!=key_top(kb):
+                writes += reveal(self.panel,key_top(previous),key_top(previous)+KB)
+        return writes
+
+
+def insert_text(display, text):
+    """Offer UTF-8 on this private X server for one paste, then relinquish it."""
+    from Xlib import X, Xatom, protocol
+    from Xlib.ext.xtest import fake_input
+    root = display.screen().root
+    window = root.create_window(0,0,1,1,0,X.CopyFromParent)
+    clip, targets, utf8, mime = (display.intern_atom(x) for x in
+        ('CLIPBOARD','TARGETS','UTF8_STRING','text/plain;charset=utf-8'))
+    try:
+        window.set_selection_owner(clip, X.CurrentTime)
+        display.sync()
+        if display.get_selection_owner(clip) != window:
+            return False
+        ctrl = display.keysym_to_keycode(0xffe3)
+        v = display.keysym_to_keycode(ord('v'))
+        if not ctrl or not v:
+            return False
+        for code,typ in [(ctrl,X.KeyPress),(v,X.KeyPress),(v,X.KeyRelease),(ctrl,X.KeyRelease)]:
+            fake_input(display,typ,code)
+        display.flush()
+        end=time.monotonic()+2
+        sent=False
+        while time.monotonic()<end:
+            if not display.pending_events():
+                if not select.select([display],[],[],.05)[0]:
+                    continue
+            if not display.pending_events():
+                continue
+            ev=display.next_event()
+            if ev.type==X.SelectionClear:
+                break
+            if ev.type!=X.SelectionRequest or ev.selection!=clip:
+                continue
+            prop=ev.property or ev.target
+            if ev.target==targets:
+                ev.requestor.change_property(prop,Xatom.ATOM,32,[targets,utf8,mime])
+            elif ev.target in (utf8,mime):
+                ev.requestor.change_property(prop,ev.target,8,text.encode('utf8'))
+                sent=True
+                end=min(end,time.monotonic()+.18)
+            else:
+                prop=X.NONE
+            ev.requestor.send_event(protocol.event.SelectionNotify(time=ev.time,
+                requestor=ev.requestor,selection=clip,target=ev.target,property=prop))
+            display.flush()
+        return sent
+    finally:
+        window.destroy()
+        display.flush()
+
+
+def chinese_editor(touch, mode, fb, interrupt=None):
+    from functools import lru_cache
+    from PIL import ImageFont
+    spec=importlib.util.spec_from_file_location('x08_editor',BOARD/'muse_compose.py')
+    editor=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(editor)
+    @lru_cache(maxsize=8)
+    def face(size):
+        return ImageFont.truetype(FONT,size)
+    def events():
+        sensor=Touch(mode,touch)
+        while touch in select.select([touch,interrupt] if interrupt else [touch],[],[],90)[0]:
+            event=sensor.feed(*EVENT.unpack(touch.read(EVENT.size))[2:])
+            if event and not event[2]:
+                yield event[:2]
+    return editor.compose(events(),lambda im:paint(fb,im,0,0),face,
+                          hint='先选中网页搜索框，再填入文字',music=True,
+                          paint=lambda im,x,y:paint(fb,im,x,y))
+
+
+def media_bus(run,launch):
+    # No system bus, external applications, activation files or address sharing.
+    # Only this kiosk and the child browser see this private session socket.
+    if not os.getuid() or not re.fullmatch(r'/tmp/[a-zA-Z0-9._-]+',str(run)):
+        return None
+    if not shutil.which('dbus-daemon') or not importlib.util.find_spec('dbus'):return None
+    path=run/'media-bus'
+    cfg=run/'media.conf'
+    cfg.write_text(f"""<busconfig>
+      <type>session</type><listen>unix:path={path}</listen><auth>EXTERNAL</auth>
+      <policy context="default">
+        <allow user="music"/><allow own="org.mpris.MediaPlayer2.chromium"/>
+        <allow own_prefix="org.mpris.MediaPlayer2"/>
+        <allow send_destination="*"/><allow receive_sender="*"/>
+      </policy>
+    </busconfig>""")
+    proc=launch('dbus-daemon','--nofork','--nopidfile','--config-file='+str(cfg))
+    for _ in range(60):
+        if proc.poll() is not None:break
+        if path.is_socket():return path
+        time.sleep(.025)
+    raise RuntimeError('local media bus startup failed')
+
+
+@lru_cache(maxsize=1)
+def player_module():
+    spec=importlib.util.spec_from_file_location('apple_player',HERE/'apple_player.py')
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def suspend_audio(flag):
+    # Only this process's private Pulse server owns the music sink.
+    if not os.environ.get('PULSE_SERVER','').startswith('unix:/tmp/'):return False
+    try:
+        subprocess.run(['pactl','suspend-sink','x08_pcm','1' if flag else '0'],
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=2)
+        return True
+    except (OSError,subprocess.SubprocessError):return False
+
+
+def quiet(player):
+    state=player.read()
+    if state and state['status']=='Playing':
+        if 'PlayPause' not in state['enabled']:return False
+        try:player.rpc(player_module().PLAYER,'Pause')
+        except Exception:return False
+        for _ in range(12):
+            time.sleep(.05)
+            state=player.read()
+            if state and state['status']!='Playing':break
+        else:return False
+    return suspend_audio(True)
+
+
+def discard_contacts(touch):
+    # A separate evdev queue collected touches while another app owned the panel.
+    # Never turn those into taps on a browser control after resuming.
+    while select.select([touch],[],[],0)[0]:
+        if not os.read(touch.fileno(),EVENT.size*128):raise EOFError()
+
+
+def music_sidebar(frame):
+    """Recognize only the public 100% desktop navigation. No DOM or cookies."""
+    import hashlib
+    fd=frame.fileno()
+    offset,_=xwd_layout(os.pread(fd,100,0))
+    if offset<100 or os.fstat(fd).st_size!=offset+PW*PH*4:return None
+
+    def read(x,y,w=1):
+        line=os.pread(fd,w*4,offset+(y*PW+x)*4)
+        if len(line)!=w*4:raise OSError('short X11 row')
+        return line
+
+    # The wordmark and the four sidebar icons must ALL match the tested
+    # shapes. Compare only foreground/background contrast, not antialiasing
+    # colors or translated labels. Fail closed on overlays, zoom or redesign.
+    if min(read(23,22)[:3])<235:return None
+    signature=hashlib.sha256()
+    for x,y,w,h in ((23,22,119,37),(25,85,25,24),(25,125,25,24),
+                    (25,165,25,24),(25,205,25,24)):
+        pixels=b''.join(read(x,j,w) for j in range(y,y+h))
+        base=sum(pixels[:3])
+        signature.update(bytes(abs(sum(pixels[i:i+3])-base)>80 for i in range(0,len(pixels),4)))
+    if signature.hexdigest()[:32]!='1fc28ae78765836f947e06998a365b15':return None
+    # A storefront prompt must be left to the customer. It is never a
+    # navigation target. Ignore the text and check the public footer only.
+    if all(40<min(read(x,698)[:3])<125 for x in (776,1113,1260)):return 'prompt'
+    for name,y in (('search',98),('home',138)):
+        if sum(read(216,y)[:3])+12<sum(read(10,y)[:3]):return name
+    # The initial splash and the transient storefront both have the same
+    # sidebar. Wait for the settled web client: the normal library icon rail
+    # below Radio, or its public promotional footer. Never click the footer.
+    if all(max(read(x,700)[:3])<34 for x in (12,221,1014)):
+        return 'ready'
+    if any(max(row)-min(row)>85 for row in
+           (read(26,y,18)[1::4] for y in range(255,371,5))):
+        return 'ready'
+    return 'other'
+
+
+def single_browser(display):
+    from Xlib import X, error
+    root=display.screen().root
+    try:
+        clients=root.get_full_property(display.intern_atom('_NET_CLIENT_LIST'),X.AnyPropertyType)
+        if clients is None or len(clients.value)!=1:return False
+        window=display.create_resource_object('window',int(clients.value[0]))
+        if display.get_input_focus().focus!=window:return False
+        g=window.get_geometry()
+        return ((g.width,g.height)==(PW,PH) and window.get_attributes().map_state==X.IsViewable
+                and any('chrome' in name.lower() for name in (window.get_wm_class() or ())))
+    except error.XError:
+        return False
+
+
+def library_retry_visible(frame):
+    """Match only Apple's stock Chinese error and Retry control at native zoom.
+
+    Called after verifying the sidebar and foreground. No written image, page
+    text, login fields, or account state. Never press a button on a match.
+    """
+    import hashlib
+    from PIL import Image
+    fd=frame.fileno()
+    offset,fmt=xwd_layout(os.pread(fd,100,0))
+    if offset<100 or os.fstat(fd).st_size!=offset+PW*PH*4:return False
+    x,y,w,h=612,285,278,185
+    raw=b''.join(os.pread(fd,w*4,offset+(line*PW+x)*4) for line in range(y,y+h))
+    if len(raw)!=w*h*4:return False
+    image=Image.frombytes('RGB',(w,h),raw,'raw',fmt)
+    # Threshold in C. The signature is the same for either pixel order.
+    from PIL import ImageChops
+    a,b,c=image.split()
+    mask=ImageChops.lighter(ImageChops.lighter(a,b),c).point([1]*150+[0]*106)
+    return hashlib.sha256(mask.tobytes()).hexdigest()[:20]=='06f353c91d989df4f5cf'
+
+
+class DirectNavigation:
+    """Follow a user-requested link in Apple's own single-page client once."""
+    rows={'search':98,'home':138,'listen':138}
+
+    def __init__(self,display,frame):
+        self.display=display
+        self.frame=frame
+        self.cancel()
+
+    def cancel(self):
+        self.pending=None
+        self.library_until=0
+        self.library_since=None
+        self.library_ready=None
+        self.prompt_since=None
+        self.library_next=0
+        self.show_library=False
+
+    def library_failed(self,now):
+        if not self.library_until or now<self.library_next:return False
+        if now>=self.library_until:
+            self.cancel()
+            return False
+        self.library_next=now+.35
+        current=self.visible()
+        if self.transition and current==self.transition:return False
+        self.transition=None
+        if current in ('search','home'):
+            self.cancel()
+            return False
+        # Apple may briefly paint a region prompt before it resolves the
+        # signed-in storefront. Never interact with that prompt. If it stays
+        # up, let the user handle it; any touch retires the observer.
+        if current=='prompt':
+            if self.prompt_since is None:self.prompt_since=now
+            self.library_since=self.library_ready=None
+            self.show_library=now-self.prompt_since>=5
+            return False
+        self.prompt_since=None
+        try:
+            matched=current=='ready' and library_retry_visible(self.frame)
+        except (ValueError,OSError,struct.error):
+            matched=False
+        # During a retry the old frame may still be on screen. Require the
+        # old document to disappear and the new result to settle first.
+        if not matched:
+            self.library_since=None
+            if current!='ready':self.library_ready=None
+            elif self.library_ready is None:self.library_ready=now
+            self.show_library=self.library_ready is not None and now-self.library_ready>=.6
+            return False
+        self.library_ready=None
+        self.show_library=False
+        if self.library_since is None:self.library_since=now
+        if now-self.library_since<.7:return False
+        self.cancel()
+        return True
+
+    def visible(self):
+        try:
+            sidebar=music_sidebar(self.frame)
+            if sidebar and single_browser(self.display):return sidebar
+        except (ValueError,OSError,struct.error):pass
+        return None
+
+    def select(self,page):
+        if page not in self.rows:return False
+        current=self.visible()
+        if not current or current=='prompt':return False
+        from Xlib import X
+        from Xlib.ext.xtest import fake_input
+        # A press selects the search field even when Search is highlighted.
+        # Never dispatch a keyboard shortcut into an unknown focused field.
+        fake_input(self.display,X.MotionNotify,x=66,y=self.rows[page])
+        fake_input(self.display,X.ButtonPress,1)
+        fake_input(self.display,X.ButtonRelease,1)
+        self.display.flush()
+        return True
+
+    def wait(self,page,now,*,transition=None):
+        self.cancel()
+        if page=='library':
+            self.library_until=now+32
+            self.transition=transition
+            return
+        self.pending=page if page in self.rows else None
+        self.until=now+45
+        self.next=now
+        self.stable=None
+        self.transition=transition
+        self.sent=False
+        self.attempts=0
+
+    def step(self,now):
+        if not self.pending or now<self.next:return False
+        self.next=now+.16
+        if now>=self.until:
+            self.pending=None
+            return False
+        current=self.visible()
+        if current!=self.transition:self.transition=None
+        if not current or current in ('prompt','other'):
+            self.stable=None
+            # The website can resolve the signed-in storefront after drawing
+            # an initial page. Only an intervening region prompt permits a new
+            # attempt. No input is ever sent to the prompt itself.
+            if current=='prompt' and self.attempts<2:self.sent=False
+            return False
+        if self.transition:return False  # still the frame from before Alt+Home
+        if self.sent:
+            if self.rows.get(current)==self.rows[self.pending]:self.pending=None
+            return False
+        if self.stable is None:self.stable=now
+        if now-self.stable<.8:return False
+        self.sent=self.select(self.pending)
+        if self.sent:self.attempts+=1
+        else:self.stable=None
+        return self.sent
+
+
+class TwilightSeat:
+    """Exclusive foreground login or background MusicKit, never both."""
+    def __init__(self,channel,page):
+        self.channel=channel
+        self.page=page
+        self.native=page=='native'
+        self.catalog=None
+        self.generation=0
+        self.track=None
+        self.handoff_until=self.seek_until=0
+        self.pending_metadata=None
+        self.direct=False
+        self.nav=None
+        self.library_error=False
+
+    def start(self):
+        # Called after dropping privileges. Keep one policy throughout the
+        # browser lifetime, including returns from the Tauri playback panel.
+        if self.native:return lambda poll:PLAYER_URL
+        self.direct=direct_library()
+        if self.direct:return lambda poll:LIBRARY_URL
+        return prepare_landing(self.page)
+
+    def close(self):
+        self.channel.close()
+
+    def take_display(self,touch):
+        self.channel.sendall(b'ready')
+        if not select.select([self.channel],[],[],5)[0] or self.channel.recv(32)!=b'paint':
+            return False
+        # evdev has a queue per reader. None of the contacts delivered
+        # during startup should be replayed over the browser.
+        discard_contacts(touch)
+        return True
+
+    def prepare_library(self):
+        """Let the Tauri panel stay interactive until the website settles."""
+        if not self.nav or not self.nav.library_until:return 'show'
+        deadline=time.monotonic()+15
+        while self.nav.library_until and time.monotonic()<deadline:
+            if select.select([self.channel],[],[],.09)[0]:
+                return 'cancel' if self.channel.recv(32)==b'cancel' else 'exit'
+            if self.nav.library_failed(time.monotonic()):return 'error'
+            if self.nav.show_library:break
+        return 'show'
+
+    def configure(self,command,run):
+        # Keep the session and profile alive on return. Use the browser's
+        # native Home command rather than pasting a URL into a focused field.
+        self.folder=run/'twilight-home'
+        self.folder.mkdir(mode=0o700)
+        index=command.index('--')
+        command[index:index]=['--ro-bind',str(self.folder),'/run/music/twilight-home']
+        command.insert(-1,'--homepage=file:///run/music/twilight-home/index.html')
+
+    def navigate(self,page,key,*,reload=False):
+        if page=='resume' and not reload:
+            if self.nav:self.nav.cancel()
+            return True
+        if page not in PAGES:return False
+        if page==self.page and not reload and not self.nav:return True
+        if self.direct:
+            if self.nav and not reload and self.nav.select(page):
+                self.nav.cancel()
+                self.page=page
+                return True
+            site=LIBRARY_URL
+        else:
+            site=prepare_landing(page)(lambda:None)
+            if site!=URL and not re.fullmatch(re.escape(URL)+r'(?:[a-z]{2}/)?(?:search|library/songs|home)',site):
+                return False
+        html=('<!doctype html><meta name="referrer" content="no-referrer">'
+              '<meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;">'
+              f'<meta http-equiv="refresh" content="0;url={site}">')
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.folder,delete=False) as f:
+                f.write(html.encode('ascii'))
+            os.replace(f.name,self.folder/'index.html')
+            transition=self.nav and self.nav.visible()
+            if not key('Home','Alt_L'):return False
+        except OSError:return False
+        if self.nav:
+            # A manual refresh belongs to the visible browser, including
+            # "view original page". Only a panel request may return an L.
+            if page=='library' and reload:self.nav.cancel()
+            else:self.nav.wait(page,time.monotonic(),transition=transition)
+        self.page=page
+        return True
+
+    def report(self,current,volume,player=None):
+        if not current or current['status']=='Stopped':current={}
+        # The MPRIS reader caps very large values at one week. During MSE
+        # startup or for an unbounded stream this is not a seekable length.
+        if current.get('length')==604800:
+            current=dict(current,length=0,pos=0,enabled=current.get('enabled',set())-{'SetPosition'})
+        identity=tuple(current.get(k) for k in ('service','track','title','artist','length'))
+        if self.track!=identity:
+            self.track=identity
+            self.generation+=1
+        packet=[current.get('title','')[:240],current.get('artist','')[:960],
+                current.get('status','Stopped'),sorted(current.get('enabled',())),
+                current.get('pos',0),current.get('length',0),volume,self.generation]
+        # Preserve subsecond precision for timed lyrics. The kiosk's legacy
+        # progress bar intentionally truncates MPRIS position to whole seconds.
+        if self.native and player and packet[5]:
+            try:
+                position=player.rpc('org.freedesktop.DBus.Properties','Get','ss',
+                                    ('org.mpris.MediaPlayer2.Player','Position'))
+                ms=int(position)//1000
+                if 0<=ms<=packet[5]*1000 and ms//1000==packet[4]:
+                    packet.append(ms)
+            except Exception:pass
+        return json.dumps(packet,ensure_ascii=False).encode()
+
+    def change(self,packet,player,current):
+        if not current or current['status']=='Stopped':return b'unsupported'
+        try:action,value,generation=json.loads(packet)
+        except (ValueError,TypeError):return b'unsupported'
+        if generation!=self.generation:return b'changed'
+        if action=='volume':return b'unsupported'  # Owned by the desktop's master level.
+        if action=='seek':
+            if (type(value) not in (int,float) or not 0<=value<=1 or
+                    not 0<current.get('length',0)<604800):return b'unsupported'
+        else:
+            names={'toggle':'播放 / 暂停','previous':'上一首','next':'下一首'}
+            if not isinstance(action,str) or action not in names:return b'unsupported'
+        if self.native and self.catalog:
+            capability={'seek':'SetPosition','previous':'Previous','next':'Next','toggle':'PlayPause'}[action]
+            if capability not in current['enabled']:return b'unsupported'
+            error=self.catalog.transport(action,value,current)
+            if not error and action=='seek':
+                # The actual seek can land after the acknowledgement.
+                self.seek_until=time.monotonic()+1.8 if value*current['length']<3 else 0
+            return error
+        error=player.send('定位',current,value) if action=='seek' else player.send(names[action],current)
+        if error:return b'changed' if error=='曲目已更新' else b'unsupported'
+
+    def wait_for_snapshot(self, delay):
+        # During a transient MPRIS gap only a new selection is independent
+        # of the previous clock. Leave transport, jumps and other packets
+        # in order for the normal loop with the freshly checked generation.
+        if self.channel is None or self.catalog is None:
+            time.sleep(delay)
+            return
+        end=time.monotonic()+delay
+        if not select.select([self.channel],[],[],delay)[0]:return
+        packet=self.channel.recv(16384,socket.MSG_PEEK)
+        if packet.startswith(b'Q') and not packet.startswith(b'Q@'):
+            ident,args=json.loads(packet[1:])
+            if args.get('kind') in ('play','all'):
+                self.catalog.submit(self.channel,self.channel.recv(16384)[1:])
+        # Preserve the full confirmation window even if playback is slow.
+        time.sleep(max(0,end-time.monotonic()))
+
+    def snapshot(self,player,previous):
+        if not player:return None
+        current=player.read()
+        if not self.native or not previous or previous.get('status')=='Stopped':
+            return current
+        # Chrome can briefly unpublish its media session on pause or when
+        # switching audio routes. A temporary D-Bus miss must not split the
+        # recording into two generations and discard its verified cover.
+        # Never report stale media: retry the read, and honor a confirmed stop.
+        for delay in (.09,.20,.36):
+            if current and current.get('status')!='Stopped':
+                break
+            self.wait_for_snapshot(delay)
+            current=player.read()
+        return current
+
+    def waiting_for_title(self,previous,current,now):
+        # Chrome's private MPRIS session can reset Position a second before
+        # Metadata on a gapless boundary. Do not rewind the old lyrics or
+        # assign an intermediate generation with the next title and old length.
+        # A real repeat of the same recording must still get through.
+        if (self.native and now>=self.seek_until and previous and current and
+                previous['status']==current['status']=='Playing' and
+                previous.get('service')==current.get('service') and
+                32<previous['length']<604800 and previous['pos']>=previous['length']-3 and
+                current['pos']<=2):
+            if not self.handoff_until:self.handoff_until=now+1.8
+            if now<self.handoff_until:
+                if not current['title'] or not 0<current['length']<604800:return True
+                same_title=current['title']==previous['title']
+                same_length=current['length']==previous['length']
+                if same_title and same_length and current['artist']==previous['artist']:return True
+                # Adjacent recordings can share a title, artist or duration.
+                # Check a partially changed label once more, instead of
+                # waiting for a title change that may never come.
+                if not current['pos'] and (same_title or same_length):
+                    label=(current['title'],current['artist'],current['length'])
+                    if label!=self.pending_metadata:
+                        self.pending_metadata=label
+                        return True
+        self.handoff_until=0
+        self.pending_metadata=None
+        return False
+
+    def background(self,player,touch,children,key,*,library_error=False):
+        # The first B or L transfers both planes. S is a coalescible update,
+        # R acknowledges a specific command after Chrome has had time to react.
+        current=last=None
+        deadline=boost_until=0
+        prefix=b'L' if library_error else b'B'
+        activity=self.catalog.activity if self.native and self.catalog else None
+        sources=[self.channel] if activity is None else [self.channel,activity]
+        while all(p.poll() is None for p in children):
+            if time.monotonic()>=deadline:
+                reading=self.snapshot(player,current)
+                if not prefix and self.waiting_for_title(current,reading,time.monotonic()):
+                    # Keep accepting commands while waiting for a coherent
+                    # sample. Only the unsolicited status update is deferred.
+                    deadline=time.monotonic()+.10
+                    continue
+                current=reading
+                # The native UI and keys control the shared mono filter.
+                # Polling or reducing an individual Chrome stream would
+                # report the wrong gain and reset when the stream changes.
+                payload=self.report(current,None,player)
+                if prefix or (payload!=last and select.select([],[self.channel],[],0)[1]):
+                    self.channel.sendall((prefix or b'S')+payload)
+                    last=payload
+                prefix=None
+                now=time.monotonic()
+                # A successful SDK response can arrive before the first
+                # finite MPRIS clock. Poll briefly during a handoff only.
+                deadline=now+(.14 if now<boost_until else .95)
+            ready=select.select(sources,[],[],max(0,deadline-time.monotonic()))[0]
+            if activity in ready:
+                os.read(activity,4096)
+                boost_until=time.monotonic()+1.8
+                # A transport acknowledgement still needs its settling time.
+                if not prefix:deadline=0
+            if self.channel not in ready:continue
+            cmd=self.channel.recv(16384 if self.native else 256)
+            if not cmd or cmd==b'x':return False
+            if cmd==b'cancel':continue  # crossed an in-flight B
+            if self.native and cmd.startswith((b'PQ',b'q')):
+                self.catalog.fragment(cmd)
+                continue
+            if self.native and cmd.startswith(b'Q'):
+                self.catalog.submit(self.channel,cmd[1:],current,self.generation)
+                continue
+            if cmd.startswith(b'f') or cmd==b'plibrary':
+                if self.native:
+                    self.channel.sendall(b'failed')
+                    continue
+                preparing=cmd==b'plibrary'
+                if preparing and current and current['status']=='Playing':
+                    self.channel.sendall(b'playing')
+                    continue
+                page=cmd[1:].decode('ascii')
+                if not self.navigate(page,key):
+                    self.channel.sendall(b'failed')
+                    continue
+                if preparing:
+                    verdict=self.prepare_library()
+                    if verdict=='exit':return False
+                    if verdict=='cancel':
+                        if self.nav:self.nav.cancel()
+                        self.channel.sendall(b'cancelled')
+                        continue
+                    if verdict=='error':
+                        prefix=b'L'
+                        deadline=0
+                        continue
+                    if not self.take_display(touch):return False
+                else:discard_contacts(touch)
+                self.channel.sendall(b'front')
+                return True
+            error=self.change(cmd,player,current)
+            if error:
+                self.channel.sendall(error)
+                deadline=0
+            else:
+                prefix=b'R'
+                deadline=time.monotonic()+.12
+                if self.native:
+                    boost_until=time.monotonic()+4.2
+        return False
+
+
+def background(player,seat,touch,children,*,web=False):
+    last=None
+    hint=''
+    until=deadline=0
+    suspended=False
+    current=None
+    commands={b'p':'播放 / 暂停',b'n':'下一首',b'b':'上一首'}
+    while all(p.poll() is None for p in children):
+        if time.monotonic()>=deadline:
+            current=player.read()
+            data=current or {}
+            detail=hint if time.monotonic()<until else ''
+            if web and data.get('status','Stopped')=='Stopped':
+                # Never expose a stale page title, search or account text
+                # as a stopped media session on the desktop.
+                data={'title':'网页已保留'}
+                detail=detail or '轻点这里继续浏览'
+            payload=json.dumps([data.get('title','')[:96],data.get('artist','')[:80],
+                                data.get('status','Stopped'),sorted(data.get('enabled',())),
+                                detail,
+                                data.get('pos',0),data.get('length',0)],ensure_ascii=False).encode()
+            # The first packet hands off the display. Later snapshots can be
+            # coalesced when another application has the desktop occupied.
+            if payload!=last and (last is None or select.select([],[seat],[],0)[1]):
+                seat.sendall(payload)
+                last=payload
+            deadline=time.monotonic()+.95
+        if not select.select([seat],[],[],max(0,deadline-time.monotonic()))[0]:continue
+        cmd=seat.recv(8)
+        if not cmd or cmd==b'x':return False
+        if cmd==b'q':
+            suspended=suspended or quiet(player)
+            seat.sendall(b'quiet' if suspended else b'busy')
+        elif cmd==b'f' or cmd in commands:
+            if cmd in commands and web and (not current or current['status']=='Stopped'):
+                continue
+            if suspended:
+                if not suspend_audio(False):return False
+                suspended=False
+            if cmd==b'f':
+                discard_contacts(touch)
+                seat.sendall(b'front')
+                return True
+            hint=player.send(commands[cmd],current)
+        elif cmd in (b'+',b'-'):
+            hint=software_volume(5 if cmd==b'+' else -5)
+        else:continue
+        until=time.monotonic()+2
+        deadline=time.monotonic()+.12
+    return False
+
+
+def now_playing(player,fb,touch,mode,children,seat=None,reclaim=None):
+    from PIL import ImageFont
+    ui=player_module()
+    @lru_cache(maxsize=10)
+    def face(n):
+        return ImageFont.truetype(FONT,n,layout_engine=ImageFont.Layout.BASIC)
+    sensor=Touch(mode,touch)
+    scrub=ui.Scrub()
+    preview_at=0
+    hint=''
+    until=deadline=0
+    current=previous=None
+    restore=False
+    fast_until=0
+    while all(p.poll() is None for p in children):
+        now=time.monotonic()
+        if now>=deadline:
+            if now>=until:hint=''
+            current=player.read()
+            if scrub.start and not ui.same_track(scrub.start,current):
+                scrub.start={}
+                restore=True
+            if previous is None:
+                paint(fb,ui.view(current,face,hint,seat is not None),0,0)
+            else:
+                for image,x,y in ui.changes(previous,current,face,hint,preview=bool(scrub.start),restore=restore):
+                    paint(fb,image,x,y)
+            previous=(current or ui.snapshot({}),hint)
+            restore=False
+            deadline=time.monotonic()+(.10 if now<fast_until else .45)
+        if not select.select([touch],[],[],max(0,deadline-time.monotonic()))[0]:continue
+        sample=EVENT.unpack(touch.read(EVENT.size))[2:]
+        event=sensor.feed(*sample)
+        seek=scrub.feed(sensor,sample[:2],*project(mode,sensor.x,sensor.y),current)
+        if seek:
+            kind,value=seek
+            if kind=='preview':
+                if time.monotonic()>=preview_at:
+                    paint(fb,ui.meter(value,face),*ui.METER[:2])
+                    preview_at=time.monotonic()+.04
+            else:
+                if kind=='commit':
+                    hint=player.send('定位',*value)
+                    until=time.monotonic()+2
+                restore=True
+                fast_until=time.monotonic()+.4
+                deadline=time.monotonic()+.12
+            continue
+        if not event or event[2]:continue
+        button=ui.hit(event[:2])
+        if button=='浏览':return False
+        if button=='返回暮光':return True
+        if button=='后台播放' and seat is not None:
+            if not current or current['status']=='Stopped':
+                hint='请先在网页选择播放内容'
+                until=time.monotonic()+2
+                deadline=0
+                continue
+            if not background(player,seat,touch,children):return True
+            if reclaim:reclaim()
+            sensor=Touch(mode,touch)
+            scrub=ui.Scrub()
+            previous=None
+            until=deadline=0
+            continue
+        if button in ('音量+','音量-'):
+            hint=software_volume(5 if button=='音量+' else -5)
+        elif button in MEDIA:
+            hint=player.send(button,current)
+        else:continue
+        until=time.monotonic()+2
+        fast_until=time.monotonic()+.4
+        deadline=time.monotonic()+.09
+    return True
+
+
+def interact(display, fb, touch, frame, ui, children, mode, font, status, gpu, official=False, watch=None, bus=None, rear=None,seat=None):
+    control=player_module().Player(bus) if bus else None
+    try:
+        return browse(display,fb,touch,frame,ui,children,mode,font,status,official,watch,control,rear,seat)
+    finally:
+        if control:control.close()
+
+
+def read_gesture(touch,sensor,kb,scroll):
+    # One evdev report spans several records. Avoid a full web repaint between
+    # them. Bound the burst and stop at a tap: it can enter a nested input loop.
+    moved=False
+    for _ in range(64):
+        data=touch.read(EVENT.size)
+        if len(data)!=EVENT.size:raise OSError('short touch read')
+        event=sensor.feed(*EVENT.unpack(data)[2:],keyboard=kb)
+        if event:
+            x,y,steps=event
+            if not steps:return moved,(x,y)
+            button=(7 if steps>0 else 6) if sensor.horizontal else (5 if steps>0 else 4)
+            scroll(x,y-BAR,button,abs(steps))
+            moved=True
+        if not select.select([touch],[],[],0)[0]:break
+    return moved,None
+
+
+def browse(display,fb,touch,frame,ui,children,mode,font,status,official,watch,control,rear=None,seat=None):
+    from Xlib import X, XK
+    from Xlib.ext.xtest import fake_input
+
+    twilight=isinstance(seat,TwilightSeat)
+    nav=seat.nav if twilight else None
+    web_tools=SEAT_TOOLS if twilight or (seat is not None and control is not None) else WEB_TOOLS
+    prefer_top=False
+    def click(x, y, button, count=1):
+        nonlocal prefer_top
+        # Keep the last tapped field visible without inspecting web content.
+        prefer_top=button==1 and y+BAR>=H-KB-32
+        fake_input(display, X.MotionNotify, x=x, y=y)
+        for _ in range(count):
+            fake_input(display, X.ButtonPress, button)
+            fake_input(display, X.ButtonRelease, button)
+        display.flush()
+
+    def key(text,modifier=None):
+        sym = text if isinstance(text, int) else ord(text) if len(text) == 1 else XK.string_to_keysym(text)
+        mapping = next(((c, i) for c, i in display.keysym_to_keycodes(sym) if i <= 1), None)
+        if not mapping:
+            return False
+        code, index = mapping
+        mods=[display.keysym_to_keycode(XK.string_to_keysym(name))
+              for name in (modifier,'Shift_L' if index else None) if name]
+        if not all(mods):return False
+        held=[]
+        try:
+            for k in mods:
+                fake_input(display,X.KeyPress,k)
+                held.append(k)
+            fake_input(display, X.KeyPress, code)
+            fake_input(display, X.KeyRelease, code)
+        finally:
+            for k in reversed(held):fake_input(display,X.KeyRelease,k)
+            display.flush()
+        return True
+
+    def action(text,*,library_error=False):
+        nonlocal feedback, expires, leave, tools, startbar, sensor
+        if text in ('网页','完成'):
+            tools=text=='网页'
+            feedback=status
+        elif text=='暂回桌面' or (twilight and text=='Apple Music'):
+            if twilight:leave=not seat.background(control,touch,children,key,library_error=library_error)
+            else:leave=not background(control,seat,touch,children,web=True)
+            if leave:return
+            sensor=Touch(mode,touch)
+            view.reclaim()
+            tools=False
+            feedback=status
+        elif text=='启动页':
+            tools='start'
+            startbar=strip([START_TOOLS],font,'首页' if prefers_home() else '搜索页')
+        elif text in ('首页','搜索页','取消') and tools=='start':
+            tools=False
+            feedback=status if text=='取消' else remember_start(text=='首页')
+        elif text in WEB_KEYS:
+            if not key(*WEB_KEYS[text]):
+                tools=False
+                feedback='此按键暂不可用'
+        elif text == '中文':
+            tools=False
+            try:
+                value = chinese_editor(touch,mode,fb,seat.channel) if twilight else chinese_editor(touch,mode,fb)
+                if not value:
+                    feedback=status
+                elif insert_text(display,value):
+                    feedback='已填入，请按回车'
+                else:
+                    feedback='请先点网页搜索框'
+            except (OSError,ValueError,ImportError,RuntimeError):
+                feedback='中文输入暂不可用'
+            finally:
+                sensor=Touch(mode,touch)
+                view.resume()
+        elif text == '刷新':
+            tools=False
+            page=nav.visible() if nav else None
+            if page in ('home','search','prompt'):
+                if page=='prompt':page=seat.page
+                ok=seat.navigate(page,key,reload=True)
+            else:
+                ok=key('F5')
+            feedback = '正在刷新' if ok else '请稍后重试'
+        elif text in MEDIA:
+            if control:
+                feedback=control.send(text) or status
+            else:feedback = '已发送媒体键' if key(MEDIA[text]) else '请用网页控制'
+        elif text in ('音量+', '音量-'):
+            feedback = software_volume(5 if text == '音量+' else -5)
+        elif control:
+            try:
+                leave=now_playing(control,fb,touch,mode,children,seat,view.reclaim)
+                feedback=status
+            finally:
+                sensor=Touch(mode,touch)
+                view.resume()
+        else:
+            feedback = 'Chrome · 本机运行' if official else 'Chromium · 本机运行'
+        expires = time.monotonic()+2.4
+
+    sensor = Touch(mode,touch)
+    view = Scanout(fb, frame, ui, rear)
+    last, bar, connected = ui[0].info.get('x08_status'), ui[0], True
+    kb, deadline, check_at = 0, 0, 0
+    changed = time.monotonic()
+    feedback, expires = status, 0
+    leave=False
+    tools=False
+    webbar=startbar=None
+    listen=False
+    boost_until=0
+    if twilight:
+        if seat.library_error:
+            action('Apple Music',library_error=True)
+            if leave:return 0
+        else:
+            seat.channel.sendall(b'front')
+    while all(p.poll() is None for p in children):
+        # Wait directly on the private damage connection after a quiet pass.
+        # Give queued touch reports priority even while a repaint is due.
+        sources=[touch]
+        if listen and watch and watch.client is not None:
+            sources.append(watch.client)
+        if twilight:sources.append(seat.channel)
+        try:
+            ready=select.select(sources, [], [], max(0,deadline-time.monotonic()))[0]
+        except (ValueError,OSError):
+            if not listen or not watch or watch.client is None:raise
+            watch.close()
+            deadline=0
+            continue
+        if twilight and seat.channel in ready:
+            if nav:nav.cancel()
+            if seat.channel.recv(32)!=b'cancel':return 0
+            action('Apple Music')
+            if leave:return 0
+            kb=deadline=0
+            continue
+        if listen and watch and watch.client in ready:deadline=0
+        if touch in ready:
+            if nav:nav.cancel()
+            moved,tap=read_gesture(touch,sensor,kb,click)
+            if tap:
+                kb = dispatch(*tap,kb,click,key,action,tools,prefer_top,web_tools)
+                if kb < 0 or leave:return 0
+            if tap or moved:
+                changed=time.monotonic()
+                if moved:boost_until=changed+.35
+                if tap or listen or not (watch and watch.client is not None):
+                    deadline=0
+                elif moved and view.native:deadline=min(deadline,changed+1/30)
+        now = time.monotonic()
+        if now >= deadline:
+            if nav and nav.library_failed(now):
+                if select.select([touch,seat.channel],[],[],0)[0]:continue
+                action('Apple Music',library_error=True)
+                if leave:return 0
+                kb=deadline=0
+                continue
+            if nav and nav.pending:
+                if nav.step(now):
+                    boost_until=now+.6
+                    feedback,expires=status,0
+                elif not nav.pending:
+                    feedback,expires='请点网页左侧导航',now+4
+            if now >= check_at:
+                connected = online(Path('/proc/net/route').read_text())
+                check_at = now+2
+            text = '网络已断开' if not connected else feedback if now < expires else status
+            if tools=='start':
+                last,bar=None,startbar
+            elif tools:
+                if webbar is None:webbar=strip([web_tools],font)
+                last,bar=None,webbar
+            elif text != last:
+                last, bar = text, toolbar(font, text)
+            # A click is a request to Chrome, not evidence of changed pixels.
+            # Wait for its repaint instead of copying the old page on release.
+            force=bar is not view.bar or kb!=view.keyboard
+            painted=view.present(bar,kb,watch,now,force)
+            if painted:changed=now
+            interval = .05 if view.native else .1
+            if view.native and now<boost_until:interval=1/30
+            if watch and watch.client is not None:
+                # Repeated identical repaints or animation hidden behind the
+                # keyboard still incur X11 work. Rate-limit those too.
+                listen=not (painted or view.scanned)
+                deadline=now+(.1 if listen else interval)
+            else:
+                listen=False
+                deadline=now+(interval if now-changed<1.5 else .5)
+    return 15
+
+
+def show(fb, buf):
+    fb.seek(0)
+    if fb.write(buf) != W * H * 4:
+        raise OSError('framebuffer')
+
+
+def browser_size(native):
+    # Only the background MusicKit process has no visible webpage. Login,
+    # storefront and account pages must keep their full touch geometry.
+    return (640,400) if native else (PW,PH)
+
+def browser_flags(gpu, *, twilight=False, native=False):
+    graphics = ['--use-gl=angle','--use-angle=gles-egl','--enable-gpu-rasterization',
+                '--disable-software-rasterizer'] if gpu else ['--disable-gpu', '--disable-gpu-shader-disk-cache',
+                               '--disable-software-rasterizer']
+    # The Tauri seat keeps the live tab when it covers the browser. On a
+    # 1 GiB X08C there is little room for frozen copies of the whole app
+    # as well. Leave the HTTP cache, history, and sign-in profile intact.
+    disabled='Translate,BackForwardCache' if twilight else 'Translate'
+    # Bounded persistent HTTP cache in the existing private Chrome profile.
+    # Keep normal validators and no-store handling for Apple's image CDN.
+    http_cache = 64 if twilight else 16
+    width,height = browser_size(native)
+    # Suppress the hidden webpage's own image gallery. Artwork for the
+    # foreground Tauri view is requested separately, in visible order.
+    images = ['--blink-settings=imagesEnabled=false'] if native else []
+    return ['--ozone-platform=x11', '--kiosk', '--no-first-run', '--lang=zh-CN', '--disable-features='+disabled,
+            '--no-default-browser-check', *graphics, '--disable-dev-shm-usage',
+            '--window-position=0,0', f'--window-size={width},{height}', f'--disk-cache-size={http_cache*1024*1024}',*images]
+
+def wm_command(run):
+    # The full desktop config sets up menus, bindings and virtual desktops
+    # that a single touch-only kiosk never uses. Keep config per session.
+    config=run/'kiosk.xml'
+    config.write_text('<openbox_config xmlns="http://openbox.org/3.4/rc">'
+                      '<desktops><number>1</number></desktops>'
+                      '<theme><name>Clearlooks</name></theme>'
+                      '</openbox_config>')
+    return ('openbox','--sm-disable','--config-file',str(config))
+
+
+def wait_for_wm(display,child,poll_back=None):
+    from Xlib import X
+    key=display.intern_atom('_NET_SUPPORTING_WM_CHECK')
+    clients=display.intern_atom('_NET_CLIENT_LIST')
+    root=display.screen().root
+    deadline=time.monotonic()+6
+    while time.monotonic()<deadline:
+        if poll_back:poll_back()
+        if child.poll() is not None:break
+        check=root.get_full_property(key,X.AnyPropertyType)
+        if check is not None and len(check.value) and root.get_full_property(clients,X.AnyPropertyType) is not None:
+            return
+        time.sleep(.02)
+    raise TimeoutError('window manager startup')
+
+def browser_visible(display):
+    from Xlib import X,error
+    prop=display.screen().root.get_full_property(display.intern_atom('_NET_CLIENT_LIST'),X.AnyPropertyType)
+    if prop:
+        for wid in prop.value:
+            try:
+                window=display.create_resource_object('window',int(wid))
+                if window.get_attributes().map_state!=X.IsViewable:continue
+                names=window.get_wm_class() or ()
+                if any('chrome' in n.lower() or 'chromium' in n.lower() for n in names):
+                    return True
+            except error.BadWindow:
+                continue
+    return False
+
+def loading_back(touch,sensor,timeout=0):
+    # One contact can straddle service readiness, browser launch or a retry.
+    # Never wait for the rest of a partial report or starve the startup checks.
+    channel=getattr(sensor,'channel',None)
+    if channel:
+        # Until the first surface is available Tauri handles input, including
+        # the cancel button. Do not interpret taps aimed at a different UI.
+        if select.select([channel],[],[],timeout)[0]:
+            channel.recv(32)
+            return True
+        return False
+    for _ in range(64):
+        ready=select.select([touch],[],[],timeout)[0]
+        if not ready:break
+        timeout=0
+        packet=touch.read(EVENT.size)
+        if len(packet)!=EVENT.size:return True
+        event=sensor.feed(*EVENT.unpack(packet)[2:])
+        # Managed starts retain the desktop header (back arrow at 85,80).
+        if event and not event[2]:
+            if event[0]<140 and event[1]<(140 if sensor.desktop_loading else BAR):
+                return True
+    return False
+
+
+def await_content(frame,touch,sensor,child,timeout=1.1):
+    """Keep the launch page over Chrome's initially white or black X11 window."""
+    offset,_=xwd_layout(os.pread(frame.fileno(),100,0))
+    samples=[offset+(y*PW+x)*4 for x,y in
+             ((PW//2,PH//2),(PW//8,PH//8),(7*PW//8,PH//8),
+              (PW//8,7*PH//8),(7*PW//8,7*PH//8))]
+    until=time.monotonic()+timeout
+    while child.poll() is None:
+        if loading_back(touch,sensor):return False
+        rgb=os.pread(frame.fileno(),3,samples[0])
+        if len(rgb)!=3:raise OSError('short startup frame')
+        blank=rgb in (bytes(3),b'\xff'*3) and all(
+            os.pread(frame.fileno(),3,p)==rgb for p in samples[1:])
+        # A contact starting on the desktop arrow must finish on that page.
+        back=sensor.start and not sensor.drag and sensor.start[0]<140 and (
+            sensor.start[1]<(140 if sensor.desktop_loading else BAR))
+        left=until-time.monotonic()
+        if left<=0 or (not blank and not back):return True
+        if loading_back(touch,sensor,min(.025,left)):return False
+    raise RuntimeError('browser closed while drawing first frame')
+
+
+def open_direct(seat,display,frame,touch,sensor,child):
+    # Keep the cancellable Tauri opening state over the bootstrap page.
+    # A slow login or a layout we do not recognize must still reach the user.
+    nav=seat.nav=DirectNavigation(display,frame)
+    now=time.monotonic()
+    nav.wait(seat.page,now)
+    deadline=now+12
+    while nav.pending and child.poll() is None and time.monotonic()<deadline:
+        if loading_back(touch,sensor,.08):return False
+        if nav.step(time.monotonic()):
+            # Let the click reach the web app before handing over both planes.
+            limit=time.monotonic()+2.4
+            while time.monotonic()<limit:
+                if loading_back(touch,sensor,.08):return False
+                nav.step(time.monotonic())
+                if not nav.pending:break
+            break
+    return child.poll() is None
+
+
+def await_window(display,child,touch,mode,timeout=12,sensor=None):
+    sensor=sensor or Touch(mode)
+    finish=time.monotonic()+timeout
+    while child.poll() is None and time.monotonic()<finish:
+        if loading_back(touch,sensor,.08):return 'back'
+        if browser_visible(display):return 'open'
+    return 'missing'
+
+def start_browser(display,launch,command,touch,mode,notify,sensor=None):
+    sensor=sensor or Touch(mode)
+    for attempt in range(2):
+        if attempt:notify('浏览器没有响应，正在重新启动…')
+        child=launch(*command)
+        state=await_window(display,child,touch,mode,sensor=sensor)
+        if state!='missing' or attempt:return state
+        # Retry only while still at launch. Never restart a visible session.
+        if child.poll() is None and browser_visible(display):return 'open'
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid,signal.SIGTERM)
+        try:child.wait(3)
+        except subprocess.TimeoutExpired:return 'missing'
+        if touch is not None and loading_back(touch,sensor,.25):return 'back'
+
+
+def close_browser(display,child):
+    """Let Chrome flush its own profile before the private session ends."""
+    from Xlib import X,protocol
+    try:
+        prop=display.screen().root.get_full_property(display.intern_atom('_NET_CLIENT_LIST'),X.AnyPropertyType)
+        if not prop:return
+        sent=False
+        for wid in prop.value:
+            window=display.create_resource_object('window',int(wid))
+            if not any('chrome' in part.lower() or 'chromium' in part.lower()
+                       for part in window.get_wm_class() or ()):continue
+            window.send_event(protocol.event.ClientMessage(window=window,
+                client_type=display.intern_atom('WM_PROTOCOLS'),
+                data=(32,[display.intern_atom('WM_DELETE_WINDOW'),X.CurrentTime,0,0,0])))
+            sent=True
+        display.flush()
+        if sent:child.wait(timeout=4)
+    except Exception:
+        # The process group is still reaped below if X11 is already gone.
+        return
+
+
+def pulse_command(run,*,virtual):
+    # The X08C speaker is wired to the left DAC. Downmix at the mono sink,
+    # then map mono to front-left only without another round of remixing.
+    sink=('module-null-sink' if virtual else 'module-alsa-sink device=hw:0,0 mmap=1 tsched=0')
+    return ['pulseaudio','-n','--daemonize=no','--exit-idle-time=-1','--fail=yes',
+            '-L',sink+' sink_name=x08_pcm format=s16le rate=48000 channels=2',
+            '-L','module-remap-sink sink_name=x08_mono master=x08_pcm channels=1 '
+                 'channel_map=mono master_channel_map=front-left remix=no',
+            '-L','module-native-protocol-unix socket='+str(run/'audio')]
+
+
+def select_speaker():
+    # Called only with PULSE_SERVER pointing at the app-private socket.
+    if not os.environ.get('PULSE_SERVER','').startswith('unix:/tmp/'):return False
+    try:
+        subprocess.run(['pactl','set-default-sink','x08_mono'],check=True,
+                       stderr=subprocess.DEVNULL,timeout=2)
+        return subprocess.check_output(['pactl','get-default-sink'],timeout=2,
+                                       stderr=subprocess.DEVNULL).strip()==b'x08_mono'
+    except (OSError,subprocess.SubprocessError):
+        return False
+
+
+def kiosk(fb, touch, run, mode, rear=None, seat=None):
+    if not os.getuid() or not os.getgid():
+        return 14
+    runtime = runpy.run_path(str(BOARD/'apple_runtime.py'))
+    official = runtime['ready']()
+    status = '播放面板  ›' if official else support()
+    gpu = official and runtime['graphics_ready']()
+    twilight=isinstance(seat,TwilightSeat)
+    native=twilight and seat.native
+    width,height=browser_size(native)
+    if twilight and not official:return 13
+    landing=seat.start() if twilight else prepare_landing() if official else None
+    children = []
+    def launch(*args):
+        child = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        children.append(child)
+        return child
+
+    class CancelStartup(Exception):pass
+    sensor=Touch(mode)
+    sensor.desktop_loading=seat is not None
+    if twilight:sensor.channel=seat.channel
+    def poll_back():
+        if not native and loading_back(touch,sensor):raise CancelStartup
+
+    def ready(path):
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            poll_back()
+            if any(p.poll() is not None for p in children):
+                raise RuntimeError('startup failed')
+            if path.exists():
+                return
+            time.sleep(.02)
+        raise TimeoutError('startup')
+
+    os.environ.update(DISPLAY=':8', XAUTHORITY=str(run / 'auth'), XDG_RUNTIME_DIR=str(run),
+                      PULSE_SERVER='unix:' + str(run / 'audio'))
+    worker=master=None
+    def load_display():
+        from Xlib.display import Display
+        return Display
+    auth = run / 'auth'
+    auth.touch(mode=0o600)
+    subprocess.run(['xauth', '-q', 'source', '-'], check=True, text=True,
+                   input='add :8 . ' + os.urandom(16).hex() + '\n')
+    try:
+        launch('Xvfb', ':8', '-nolisten', 'tcp', '-noreset', '-auth', str(auth),
+               '-screen', '0', f'{width}x{height}x24', '-fbdir', str(run), '-nocursor',
+               *(['-extension','MIT-SHM'] if official else []))
+        sound=launch(*pulse_command(run,virtual=False))
+        def loading(text):
+            if twilight:return
+            from PIL import ImageFont
+            wait,top=loading_view(text,ImageFont.truetype(FONT,24,layout_engine=ImageFont.Layout.BASIC))
+            show(fb,compose(wait,[top],0))
+            sensor.desktop_loading=False
+        # The desktop has already painted an opaque, cancellable startup page.
+        if seat is None:loading('正在打开…')
+        # Import while Xvfb is coming up, but don't connect to it before
+        # its socket and frame exist. Openbox can configure during audio setup.
+        poll_back()
+        from concurrent.futures import ThreadPoolExecutor
+        worker=ThreadPoolExecutor(max_workers=2)
+        client=worker.submit(load_display)
+        ready(run / 'Xvfb_screen0')
+        ready(Path('/tmp/.X11-unix/X8'))
+        wm=launch(*wm_command(run))
+        ready(run / 'audio')
+        if not select_speaker():return 12
+        master=MasterVolume(run)
+        if not master.start():return 12
+        # Pulse can create its socket even if ALSA rejected the hardware parameters.
+        if not any(os.readlink(p) == str(SOUND[0]) for p in Path(f'/proc/{sound.pid}/fd').iterdir()):
+            return 12
+        # A render node alone is insufficient. The session needs a verified
+        # EGL stack and a successful sandboxed Chrome preflight.
+        bus=None
+        if official:
+            try:bus=media_bus(run,launch)
+            except (OSError,RuntimeError):
+                # A missing optional transport must not strand the browser.
+                if len(children)>3:
+                    daemon=children.pop()
+                    if daemon.poll() is None:
+                        daemon.terminate()
+                        daemon.wait(timeout=2)
+                (run/'media-bus').unlink(missing_ok=True)
+        if official and not bus and not twilight:status='Apple Music'
+        poll_back()
+        while not client.done():
+            if native:time.sleep(.02)
+            elif loading_back(touch,sensor,.02):return 0
+        Display=client.result()
+        display = Display(':8')
+        if not display.has_extension('XTEST'):
+            return 15
+        wait_for_wm(display,wm,poll_back)
+        services=len(children)
+        command=startup_command(runtime,run,browser_flags(gpu,twilight=twilight,native=native),official,landing,poll_back,worker)
+        if native:
+            # This branch never gets a framebuffer, touchscreen or foreground
+            # navigation. A login starts a separate, normal Chrome after exit.
+            if not bus:return 15
+            with contextlib.ExitStack() as kit:
+                catalog=runpy.run_path(str(HERE/'apple_catalog.py'))['Library']()
+                seat.catalog=kit.enter_context(contextlib.closing(catalog))
+                player=kit.enter_context(contextlib.closing(player_module().Player(bus)))
+                child=catalog.launch(command)
+                children.append(child)
+                kit.callback(close_browser,display,child)
+                seat.background(player,None,children,None)
+                return 0 if child.poll() is None else 15
+        if twilight:seat.configure(command,run)
+        def controls():
+            # CPU-only assets. The worker never owns input, X11 or either plane.
+            from PIL import ImageFont, ImageChops
+            font=ImageFont.truetype(FONT,24,layout_engine=ImageFont.Layout.BASIC)
+            ui=overlays(font,status)
+            rotator()
+            native_scan(BOARD/'apple-scan.so')
+            if bus:player_module()
+            return font,ui
+        job=None
+        def launch_browser(*args):
+            nonlocal job
+            if len(children)>services:children.pop()
+            child=launch(*args)
+            poll_back()
+            if job is None:job=worker.submit(controls)
+            return child
+        poll_back()
+        state=start_browser(display,launch_browser,command,touch,mode,loading,sensor)
+        if state=='back':return 0
+        if state!='open':return 15
+        while not job.done():
+            if loading_back(touch,sensor,.02):return 0
+        font,ui=job.result()
+        worker.shutdown()
+        worker=None
+        poll_back()
+        try:
+            with open_frame(run) as frame, mmap.mmap(
+                    fb.fileno(), W*H*4, access=mmap.ACCESS_WRITE) as panel, contextlib.closing(DamageWatch()) as watch:
+                if not await_content(frame,touch,sensor,children[-1]):return 0
+                if twilight and seat.direct and not open_direct(seat,display,frame,touch,sensor,children[-1]):
+                    return 0
+                if twilight:
+                    if seat.page=='library':
+                        verdict=seat.prepare_library()
+                        if verdict in ('exit','cancel'):return 0
+                        seat.library_error=verdict=='error'
+                    if not seat.library_error and not seat.take_display(touch):return 0
+                return interact(display, panel, touch, frame, ui, children, mode, font, status, gpu, official, watch, bus, rear,seat)
+        finally:
+            if children[-1].poll() is None:close_browser(display,children[-1])
+    except CancelStartup:
+        return 0
+    finally:
+        if master:master.close()
+        if worker:worker.shutdown(wait=False,cancel_futures=True)
+        for child in reversed(children):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+            # dbus-run-session can exit while the browser is still saving state.
+            for _ in range(40):
+                try:
+                    os.killpg(child.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(.05)
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                time.sleep(.1)
+
+
+def run(seat=None):
+    # Grant only this seat access to playback and control while the app runs.
+    user = pwd.getpwnam('music')
+    if os.getuid():
+        return 14
+    mode = int(Path('/x08/touch-map').read_text())
+    if mode not in range(8):
+        return 15
+    prepare_x11(user)
+    with contextlib.ExitStack() as stack:
+        for node in SOUND:
+            before = node.lstat()
+            if not stat.S_ISCHR(before.st_mode):
+                return 12
+            stack.callback(os.chmod, node, stat.S_IMODE(before.st_mode))
+            stack.callback(os.chown, node, before.st_uid, before.st_gid)
+            os.chown(node, before.st_uid, user.pw_gid)
+            os.chmod(node, 0o660)
+        fb=touch=rear=None
+        if not (isinstance(seat,TwilightSeat) and seat.native):
+            fb = stack.enter_context(open('/dev/fb0', 'r+b', buffering=0))
+            touch = stack.enter_context(open(touch_path(), 'rb', buffering=0))
+            # The managed display owner repaints both layers after a handoff.
+            rear = rear_plane(stack,restore=False) if seat is not None else rear_plane(stack)
+        child = os.fork()
+        if child:
+            if seat is not None:seat.close()
+            try:
+                status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+                return status if status in (0, 12, 13, 14) else 15
+            except KeyboardInterrupt:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child, signal.SIGINT)
+                os.waitpid(child, 0)
+                return 0
+        rc = 15
+        try:
+            os.setgroups([])
+            os.setgid(user.pw_gid)
+            os.setuid(user.pw_uid)
+            os.chdir(HOME)
+            HOME.chmod(0o700)
+            os.environ.clear()
+            os.environ.update(PATH='/usr/bin:/bin', HOME=str(HOME), USER='music', LOGNAME='music', LANG='C.UTF-8')
+            os.umask(0o077)
+            with tempfile.TemporaryDirectory(prefix='music-', dir='/tmp') as td:
+                if seat is None:rc = kiosk(fb, touch, Path(td), mode, rear)
+                else:rc = kiosk(fb, touch, Path(td), mode, rear,seat)
+        finally:
+            os._exit(rc)
+
+
+if __name__ == '__main__':
+    os.environ['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+    managed=len(sys.argv)==3 and sys.argv[1]=='--desktop'
+    twilight=len(sys.argv)==4 and sys.argv[1]=='--twilight' and sys.argv[3] in (*PAGES,'native')
+    if not (managed or twilight) and sys.argv[1:] not in ([], ['--check']):
+        sys.exit(15)
+    try:
+        result = check()
+        if not result and '--check' not in sys.argv:
+            if managed or twilight:
+                with socket.socket(fileno=int(sys.argv[2])) as seat:
+                    seat.set_inheritable(False)
+                    if seat.family!=socket.AF_UNIX or seat.type!=socket.SOCK_SEQPACKET:raise ValueError()
+                    result=run(TwilightSeat(seat,sys.argv[3]) if twilight else seat)
+            else:result = run()
+    except Exception:
+        result = 15
+    sys.exit(result)

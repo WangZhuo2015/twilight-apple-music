@@ -1,0 +1,29 @@
+# 暮光 · Apple Music
+
+面向触屏的第三方 Tauri 2 应用模块，负责资料库、队列、歌词、播放控制和 MusicKit 交互。页面通过宿主提供的 `call`、`on`、`go`、`edit` 和 `toast` 接口协作。入口为 [mount](twilight/web/music/index.js)，卸载时调用它返回的清理函数。WebView 不直接操作设备。
+
+## 独立测试
+
+在当前仓库用 Node.js 22 或更新版本运行。无需安装前端依赖、连接音响或登录账号。
+
+```sh
+node --test twilight/tests/*.test.mjs
+```
+
+## Mac 调试
+
+按[宿主的快速开始](https://github.com/WangZhuo2015/x08c-alpine#mac)把四个仓库放在同一目录。运行下面的命令，或加上 `--library 文件路径` 指定本地输入。输入文件请保存在代码仓库外。
+
+```sh
+python3 -B ../x08c-alpine/workspace.py mac --page music
+```
+
+Mac 适配器读取从音乐 App 导出的资料库 XML。仅浏览和搜索曲名与艺人，忽略媒体地址，不读取音频、登录或播放。订阅、歌词、队列与连续播放的状态转换有独立的离线测试。
+
+`twilight/tests` 下的组件用例由宿主的 `check` 命令在 WKWebView 中执行。合成数据只供测试使用。硬件适配器位于 `adapters/x08c`，仅在整合测试及板端组装时加入。设备文档里的相对路径以组装后的目录为准。
+
+## 依赖与许可
+
+[板端说明](adapters/x08c/apps/apple-readme.md)。在线播放使用官方网页、用户自己的授权和相应订阅，不分发浏览器、DRM 组件、歌曲、封面或歌词。图标另见 [Bootstrap 和 Lucide 声明](twilight/web/music/icons-license.txt)。
+
+本项目与品牌方无隶属关系。原创代码采用 [MIT](LICENSE) 许可。第三方组件、商标和服务各自适用原有条款。

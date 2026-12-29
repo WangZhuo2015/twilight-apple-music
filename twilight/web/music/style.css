@@ -1,0 +1,617 @@
+.tw-music {
+  position: absolute; inset: 0; isolation: isolate;
+  background: #101013; color: white; font-size: 25px; line-height: 1.3;
+  -webkit-user-select: none; user-select: none; font-variant-numeric: tabular-nums;
+}
+.tw-music .mu-wash {
+  position:absolute; left:0; top:0; transform-origin:0 0; pointer-events:none; z-index:-1;
+}
+.tw-music button, .tw-music .mu-brand, .tw-music .mu-state, .tw-music .mu-options {
+  display: inline-flex; align-items: center; gap: 10px; white-space: nowrap;
+}
+.tw-music button {
+  min-width: 66px; height: 68px; padding: 0 18px; border-radius: 34px;
+  justify-content: center; touch-action: manipulation;
+  transition: transform .2s cubic-bezier(.22,1.45,.48,1), opacity .14s;
+}
+.tw-music button:enabled:active { transform: scale(.94); transition-duration: .07s; background-color: #a0c2e51c }
+.tw-music button:disabled { opacity: .4 }
+/* Lock transport controls on the first painted frame. The press scale
+   and release fade remain animated. */
+.tw-music .mu-controls button:disabled { transition-property: transform }
+.tw-music svg {
+  flex: none; width: 30px; height: 30px; fill: none; stroke: currentColor;
+  stroke-width: 1.85; stroke-linejoin: round; stroke-linecap: round;
+}
+.tw-music .mu-clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0 }
+/* The LCD size belongs to scanout. The library sizes itself from its
+   container and keeps the navigator and list mounted behind Now Playing. */
+.tw-music {
+  container-type: size; overflow: hidden;
+  --accent: #ff5368;
+  --edge: clamp(10px,1.8cqh,24px);
+  --side: clamp(218px,21.6cqw,344px);
+  --inset: clamp(18px,2.45cqw,50px);
+  --start: calc(var(--edge) + var(--side) + var(--inset));
+  --dock: clamp(78px,11.8cqh,112px);
+  --jacket: min(54cqh,40cqw,620px);
+  --stage-y: 6.75cqh; --stage-x: 6.72cqw;
+}
+/* Keep the small background texture allocated. Switching the browser and
+   wash must not invalidate the WebView's entire backing store. */
+.tw-music .mu-wash { opacity: 0; will-change: opacity }
+.tw-music.mu-focus .mu-wash { opacity: 1 }
+.tw-music .mu-main { position: absolute; inset: 0; pointer-events: none }
+.tw-music .mu-main > * { pointer-events: auto }
+.tw-music header, .tw-music .mu-browser {
+  opacity: 1; will-change: opacity;
+}
+.tw-music.mu-focus :is(header,.mu-browser) {
+  pointer-events: none; opacity: 0;
+}
+.tw-music header {
+  position: absolute; z-index: 1; top: var(--edge); left: var(--edge); bottom: var(--edge);
+  width: var(--side); display: flex; flex-direction: column; padding: 5px 12px 7px;
+  background: linear-gradient(147deg,#ffffff07,transparent 60%),#242427ea;
+  border-radius: clamp(22px,3.8cqh,38px); box-shadow: inset 0 0 0 1px #ffffff0d;
+}
+.tw-music .mu-brand {
+  height: clamp(60px,9.8cqh,100px); flex: none; font-size: clamp(21px,2.18cqw,34px);
+  gap: 1px; letter-spacing: -.8px;
+}
+.tw-music .mu-brand strong { font-weight: 650 }
+.tw-music [data-id=back] { width: 64px; min-width: 64px; padding: 0; margin-left: -5px }
+.tw-music [data-id=back] svg { width: 29px; height: 29px; stroke-width: 2.5 }
+.tw-music nav {
+  flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain;
+}
+.tw-music nav::-webkit-scrollbar { display: none }
+.tw-music nav button, .tw-music [data-id=account] {
+  width: 100%; height: clamp(54px,8cqh,76px); justify-content: flex-start;
+  gap: clamp(10px,1.2cqw,22px); padding: 0 clamp(11px,1.36cqw,25px);
+  border-radius: 40px; font-size: clamp(18px,1.78cqw,28px); font-weight: 500; text-align: left;
+}
+.tw-music nav svg { color: var(--accent); width: 27px; height: 27px; stroke-width: 1.95 }
+.tw-music nav [aria-pressed=true]:not([data-tab=library]) { background: #ffffff1b; font-weight: 600 }
+.tw-music nav [data-tab=library] {
+  font-size: clamp(16px,1.55cqw,24px); color: #ffffff9e; font-weight: 600;
+  justify-content: space-between; padding-top: 10px; margin-top: clamp(0px,1.2cqh,16px);
+}
+.tw-music [data-tab=library] svg, .tw-music header .mu-forward {
+  margin-left: auto; width: 17px; height: 17px; color: #ffffff80; stroke-width: 2.5;
+}
+.tw-music [data-tab=library] .mu-forward { transform: rotate(90deg) }
+.tw-music .mu-find-row { display: flex; align-items: center }
+.tw-music .mu-find-row:has([data-tab=search]:not([hidden])) [data-id=search] { width: auto; min-width: 60px }
+.tw-music .mu-find-row:has([data-tab=search]:not([hidden])) [data-id=search] span { display: none }
+.tw-music [data-tab=search] { flex: 1; min-width: 0 }
+.tw-music [data-id=account] { flex: none; padding-left: 10px; margin-top: 6px; position: relative }
+.tw-music [data-id=account]::before {
+  content: ''; position: absolute; height: 1px; background: #fff2; left: 15px; right: 15px; top: -4px;
+}
+.tw-music [data-id=account] i {
+  width: 40px; height: 40px; display: grid; place-items: center;
+  border-radius: 50%; color: white; background: linear-gradient(155deg,#ff8397,#c62b47);
+}
+.tw-music [data-id=account] .mu-user { width: 25px; height: 25px }
+.tw-music .mu-browser {
+  display: flex; flex-direction: column; min-width: 0;
+  position: absolute; left: var(--start); right: var(--inset);
+  top: var(--edge); bottom: calc(var(--edge) + var(--dock) + 3.38cqh);
+}
+.tw-music .mu-toolbar {
+  display: flex; gap: 12px; align-items: center; flex: none; margin-bottom: clamp(4px,1.45cqh,17px);
+  height: clamp(64px,9.4cqh,104px); padding-left: 10px;
+}
+.tw-music .mu-toolbar h1, .tw-music [data-id=detail] { flex: 1; min-width: 0 }
+.tw-music .mu-toolbar h1 { margin: 0; font-size: clamp(30px,3.25cqw,48px); letter-spacing: -.8px; font-weight: 680 }
+.tw-music .mu-toolbar [data-id=cached] {
+  max-width: 69%; font-size: clamp(15px,1.65cqw,22px); color: #c4c2ca; font-weight: 500
+}
+.tw-music .mu-toolbar button {
+  height: 64px; min-width: 64px; padding: 0; font-size: 22px; color: white; position: relative;
+}
+.tw-music :is([data-id=refresh],[data-id=menu],[data-id=all])::before {
+  position: absolute; content: ''; inset: 5px; background: #ffffff14; border-radius: 35px;
+}
+.tw-music [data-id=parent] { max-width: 100%; font-weight: 600; font-size: clamp(23px,2.24cqw,34px) }
+.tw-music [data-id=parent] svg { color: var(--accent) }
+.tw-music [data-id=refresh] svg { width: 25px; height: 25px; stroke-width: 2 }
+.tw-music .mu-toolbar [data-id=all] { color: #ff697b; padding: 0 26px; font-weight: 600; gap: 7px }
+.tw-music [data-id=all] svg { fill: currentColor; width: 20px; height: 20px }
+.tw-music [data-id=menu] { display: none }
+.tw-music .mu-rail { flex: none; padding: 0 8px 10px }
+.tw-music [data-id=filters], .tw-music [data-id=notice] {
+  display: flex; align-items: center; font-size: 21px; border-radius: 40px; background: #fff1;
+}
+.tw-music [data-id=filters] button { flex: 1; color: #ffffffba; height: 64px }
+.tw-music [data-id=filters] button[aria-pressed=true] { background: #ffffff21; color: white; font-weight: bold }
+.tw-music [data-id=notice] { padding: 0 3px 0 24px; justify-content: space-between; color: #ffffffc4 }
+.tw-music [data-id=verify] { color: #ff7584; font-weight: 600 }
+.tw-music button.mu-deck {
+  display: flex; margin: 0 auto; padding: 0; width: 408px; height: 408px; border-radius: 14px;
+  position: relative; overflow: hidden;
+  background:
+    radial-gradient(ellipse at 17% 100%, #d16d82, transparent 57%),
+    linear-gradient(136deg, #657b9f, #403653 51%, #222d49);
+  box-shadow: 0 16px 28px #0903113d,0 4px 9px #0703131c,0 0 0 1px #ffffff12;
+}
+.tw-music [data-id=centerPose] {
+  position:absolute; pointer-events:none; visibility:hidden; top:var(--stage-y);
+  width:var(--jacket); height:var(--jacket); left:calc((100% - var(--jacket))/2);
+}
+.tw-music button.mu-deck { z-index: 1; transform: translateZ(0) }
+.tw-music .mu-deck.mu-travel .mu-state { visibility: hidden }
+.tw-music.mu-jacket button.mu-deck { background:#17171a; box-shadow:0 8px 25px #09031135 }
+.tw-music button.mu-deck, .tw-music button.mu-track-info { transition:none }
+.tw-music button.mu-deck:disabled { opacity: 1 }
+.tw-music.mu-jacket :is(.mu-arm,.mu-disc) { display: none }
+.tw-music [data-id=jacket] {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+}
+.tw-music .mu-disc, .tw-music .mu-disc::before, .tw-music .mu-disc::after {
+  position: absolute;
+  border-radius: 50%;
+}
+.tw-music .mu-disc {
+  width: 229px;
+  height: 229px;
+  top: 95px;
+  left: 74px;
+  background: conic-gradient(from 213deg,
+    #101523, #343854 19deg, #111627 36deg, #080d18 61deg, #101626 86deg,
+    #465a7d 108deg, #222f4c 123deg, #101626 139deg, #080d18 159deg,
+    #362538 184deg, #13131f 198deg, #080d18 230deg, #1a1a2e 261deg,
+    #6d4457 286deg, #1e1a2b 308deg, #080d18 339deg, #101523);
+  box-shadow: 0 0 0 2px #adb9d290, 0 0 0 8px #0b1423, 0 12px 18px 6px #05081466;
+}
+.tw-music .mu-disc::before {
+  content: '';
+  inset: 7px;
+  background:
+    repeating-radial-gradient(circle closest-side, #8e9ec633 0 1px, #0003 1px 2px, transparent 2px 4px),
+    repeating-radial-gradient(circle closest-side, #080f1daa 0 4px, #a9cfff30 4px 5px, transparent 5px 37px);
+}
+.tw-music .mu-disc::after {
+  content: '';
+  inset: 67px;
+  background: var(--ink) url('./label.svg') center / cover;
+  box-shadow: 0 0 0 4px #0e1829, 0 0 0 5px #818ba577, 0 0 0 12px #080d18a6;
+}
+.tw-music .mu-arm {
+  position: absolute;
+  left: 254px;
+  top: 71px;
+  width: 98px;
+  height: 244px;
+  background: url('./arm.svg') center / contain no-repeat;
+  transform-origin: 64px 45px;
+  transform: rotate(-18deg);
+  transition: transform .5s ease-in-out;
+}
+.tw-music.playing .mu-arm { transform: rotate(6deg) }
+.tw-music .mu-caption { display: flex; align-items: center; margin: 12px 0 0 }
+.tw-music .mu-track-info { flex: 1; min-width: 0; text-align: left }
+.tw-music [data-id=title] {
+  font-size: 29px; font-weight: 600; line-height: 35px; letter-spacing: -.4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tw-music .mu-byline { color: #ffffffbd; font-size: 22px; line-height: 29px; margin-top: 1px }
+.tw-music .mu-player .mu-state {
+  position: absolute; top: 106px; left: 14px; height: 34px; z-index: 1; font-size: 16px; pointer-events: none;
+  padding: 0 10px; border-radius: 14px; color: white; background: #090a17bb;
+}
+.tw-music .mu-state svg { width: 23px; height: 23px }
+.tw-music [data-id=preview] {
+  padding: 1px 8px; border-radius: 7px; background: #ffc2981c; color: var(--peach); font-size: 18px;
+}
+.tw-music .mu-meter {
+  height: 68px;
+  position: relative;
+  touch-action: none;
+  color: #ffffffc9;
+  border-radius: 16px;
+}
+.tw-music .mu-meter::before, .tw-music .mu-meter i, .tw-music .mu-meter b {
+  position: absolute;
+  left: 0;
+  top: calc(50% - 4px);
+  height: 8px;
+  border-radius: 8px;
+  pointer-events: none;
+}
+.tw-music .mu-meter::before { content: ''; right: 0; background: #ffffff42 }
+.tw-music .mu-meter i { width: var(--mu-percent); background: currentColor }
+.tw-music .mu-meter b {
+  left: var(--mu-percent);
+  top: calc(50% - 12px);
+  margin-left: -12px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--fg);
+  transform: scale(0); transition: transform .15s;
+}
+.tw-music .mu-meter.mu-readonly b { display: none }
+.tw-music .mu-times {
+  display: flex; justify-content: space-between; margin: -17px 0 0;
+  pointer-events: none; color: #ffffffad; font-size: 18px; line-height: 21px;
+}
+.tw-music [data-id=locating] { color: white; font-size: 19px }
+.tw-music .mu-deck[aria-busy=true] + .mu-caption [data-id=album] { display: none }
+.tw-music.mu-picking .mu-player .mu-clock { visibility: hidden }
+.tw-music .mu-controls, .tw-music .mu-volume { display: flex; align-items: center; justify-content: center }
+.tw-music .mu-controls button { width: 82px; height: 74px; padding: 0; border-radius: 50% }
+.tw-music .mu-volume .mu-meter { flex: 1 }
+.tw-music .mu-volume button { width: 68px; padding: 0 }
+.tw-music .mu-solid { fill: currentColor; stroke: none }
+.tw-music [data-id=seek] { height: 64px; margin: 0; }
+.tw-music [data-id=seek]::before,
+.tw-music [data-id=seek] i { top: 21px }
+.tw-music [data-id=seek] b { top: 12px }
+.tw-music .mu-meter.dragging b { transform: scale(1.15) }
+.tw-music .mu-controls {
+  justify-content: space-between; gap: 0; margin: 0 -6px; height: 77px;
+}
+.tw-music .mu-controls svg { width: 43px; height: 43px }
+.tw-music .mu-controls [data-id=toggle] { color: white; background: none; width: 88px }
+.tw-music .mu-controls [data-id=toggle]:active { background: #fff2 }
+.tw-music [data-id=toggle] svg { width: 55px; height: 55px }
+.tw-music [data-id=toggle] .mu-startIcon { width: 61px; height: 61px }
+.tw-music.playing [data-id=toggle] .mu-startIcon,
+.tw-music:not(.playing) [data-id=toggle] .mu-holdIcon,
+.tw-music [data-id=repeat].single .mu-repeatIcon,
+.tw-music [data-id=repeat]:not(.single) .mu-oneIcon { display: none }
+.tw-music .mu-controls :is([data-id=shuffle],[data-id=repeat]) {
+  width: 66px; color: #fff9; border-radius: 18px;
+}
+.tw-music .mu-controls :is([data-id=shuffle],[data-id=repeat]) svg {
+  width: 27px; height: 27px; fill: none; stroke-width: 2.35;
+}
+.tw-music .mu-controls [aria-pressed=true] { color: white }
+.tw-music .mu-controls [aria-pressed=true]::before {
+  content: ''; position: absolute; width: 50px; height: 45px; border-radius: 14px; background: #ffffff2b;
+}
+.tw-music .mu-volume { color: #ffffffab; gap: 0; margin: 0 -20px }
+.tw-music .mu-volume svg { width: 29px; height: 29px }
+.tw-music [data-id=list] { flex: 1; min-height: 0; overflow: hidden; touch-action: none; contain: strict; overflow-anchor: none }
+.tw-music .mu-press {
+  position:absolute; top:0; left:0; right:0; z-index:1; border-radius:13px;
+  background:#ffffff30; pointer-events:none; opacity:0; will-change:transform,opacity;
+}
+.tw-music [data-id=strip] { height: 100%; will-change: transform }
+.tw-music [data-id=rows] { background: #101013 }
+.tw-music [data-id=rows] { position: relative; min-width: 0; overflow-anchor: none }
+.tw-music .mu-entry {
+  position: absolute; left: 0; width: 100%; display: grid; padding: 0 16px;
+  grid-template-columns: 68px minmax(0,1fr) auto; gap: 16px; height: 100px;
+  text-align: left; border-radius: 16px; touch-action: none; contain: layout paint; transition: none;
+}
+.tw-music .mu-entry:enabled:active { transform: none; background: transparent }
+.tw-music .mu-browser .mu-entry:enabled.pressed { background: #ffffff36 }
+.tw-music .mu-entry::after {
+  position: absolute; content: ''; bottom: 0; left: 100px; right: 16px;
+  height: 1px; background: #ffffff23;
+}
+.tw-music .mu-entry.now { background: #ffffff1c }
+.tw-music .mu-entry.now::after, .tw-music .mu-entry.waiting::after { display: none }
+.tw-music .mu-entry.now .mu-copy bdi:first-child { font-weight: 600 }
+.tw-music .mu-art {
+  position: relative; display: grid; width: 68px; height: 68px; place-items: center;
+  border-radius: 8px; color: #ebeffc; background: linear-gradient(140deg,#9bbee542,#28162f66) #45385c; overflow: hidden;
+}
+.tw-music .mu-art svg { width: 33px; height: 33px; stroke-width: 1.6 }
+.tw-music .mu-art img { position: absolute; inset: 0; width: 100%; height: 100% }
+.tw-music .mu-copy { display: grid; gap: 1px; min-width: 0; font-size: 24px }
+.tw-music .mu-copy bdi:last-child, .tw-music .mu-length { font-size: 20px; color: #ffffffb5 }
+.tw-music .mu-go { display: grid; place-items: center; color: #ffffff99 }
+.tw-music .mu-go svg { width: 24px; height: 24px; stroke-width: 2.25 }
+.tw-music .mu-browser [data-media=artists] .mu-art { border-radius: 50% }
+.tw-music .mu-browser [data-media=songs] .mu-go, .tw-music .mu-browser .mu-length:empty { display: none }
+.tw-music .mu-browser :is(.now,.waiting)[data-media=songs] .mu-go {
+  display: grid; position: absolute; left: 16px; top: 16px; width: 68px; height: 68px;
+  background: #0c0b1d80; color: white; border-radius: 8px;
+}
+.tw-music .mu-browser .mu-go :is(.mu-play,.mu-wave) { width: 29px; height: 29px }
+.tw-music .mu-browser .mu-play { fill: currentColor }
+.tw-music .mu-browser .mu-entry.waiting { background: #ffffff2b }
+.tw-music .mu-browser .waiting[data-media=songs] .mu-go { background: #241523a1; color: #ffabb7 }
+/* All positions use the same measured pitch as the virtual window. */
+.tw-music .mu-browser .mu-entry {
+  height: var(--pitch); padding: 0 12px; gap: 15px; border-radius: 13px;
+  --art: calc(var(--pitch) - 18px);
+  grid-template-columns: var(--art) minmax(0,1fr) auto;
+}
+.tw-music .mu-browser .mu-entry::after { left: calc(var(--art) + 27px); right: 12px; height: 1px; background: #ffffff1c }
+.tw-music .mu-browser .mu-entry.now { background: #ffffff0d }
+.tw-music .mu-browser .now .mu-copy bdi:first-child { color: #ff6277; font-weight: 550 }
+.tw-music .mu-browser .mu-art { width: var(--art); height: var(--art); border-radius: 7px }
+.tw-music .mu-browser .mu-copy { gap: 0; font-size: clamp(20px,1.8cqw,27px) }
+.tw-music .mu-browser :is(.mu-copy bdi:last-child,.mu-length) { font-size: clamp(16px,1.5cqw,22px); color: #ffffff94 }
+.tw-music .mu-browser .mu-length { padding: 0 7px }
+.tw-music .mu-browser :is(.now,.waiting)[data-media=songs] .mu-go {
+  left: 12px; top: 9px; width: var(--art); height: var(--art); border-radius: 7px;
+}
+.tw-music .mu-browser .mu-gallery .mu-entry {
+  grid-template-columns: var(--tile); grid-template-rows: var(--tile) 53px;
+  gap: 6px; padding: 0; border-radius: 12px; align-items: start;
+  width: calc(100% / var(--cols)); left: calc(100% / var(--cols) * var(--col));
+}
+.tw-music .mu-browser .mu-gallery .mu-entry:enabled.pressed { opacity: .76; background: transparent }
+.tw-music .mu-browser .mu-gallery .mu-art { height: var(--tile); width: var(--tile); border-radius: 11px }
+.tw-music .mu-browser [data-media=artists] .mu-art { border-radius: 50% }
+.tw-music .mu-gallery .mu-art svg { width: 25%; height: 25% }
+.tw-music .mu-browser .mu-gallery .mu-copy { font-size: clamp(17px,1.56cqw,24px); line-height: 1.22 }
+.tw-music .mu-browser .mu-gallery .mu-copy bdi:last-child { font-size: clamp(15px,1.46cqw,21px) }
+.tw-music .mu-gallery [data-media=artists] .mu-copy { text-align: center }
+.tw-music .mu-gallery [data-media=artists] .mu-copy bdi:last-child,
+.tw-music .mu-gallery .mu-go, .tw-music .mu-gallery .mu-length, .tw-music .mu-gallery .mu-entry::after { display: none }
+.tw-music .mu-gallery :is(.now,.waiting)[data-media=songs] .mu-go {
+  width: var(--tile); height: var(--tile); top: 0; left: calc((100% - var(--tile))/2); border-radius: 11px;
+}
+.tw-music [data-id=footer] {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  min-height: 100%; text-align: center; font-size: 23px; color: #ffffffb8; padding: 12px 28px;
+  animation: mu-arrive .21s ease-out;
+}
+.tw-music [data-id=footer].compact { min-height: 82px; flex-direction: row; font-size: 22px; padding: 5px }
+.tw-music [data-id=summary] { font-weight: 500; color: var(--fg); font-size: 30px }
+.tw-music .compact [data-id=summary] { font-size: 22px }
+.tw-music [data-id=symbol] { display: grid; place-items: center; margin-bottom: 5px;
+  width: 94px; height: 94px; border-radius: 50%; background: #ff929e18; color: var(--rose) }
+.tw-music [data-id=symbol] svg { width: 49px; height: 49px }
+.tw-music .mu-options button { padding: 0 24px; background: #ffffff19; font-size: 22px }
+.tw-music .mu-options button:is([data-id=login],[data-id=check],[data-id=retry]) { background: var(--rose); color: var(--ink) }
+.tw-music .mu-overlay { position: absolute; inset: 0; display: grid; place-items: center; background: #030914a6; z-index: 3 }
+.tw-music .mu-overlay section { width: 832px; border-radius: 34px; padding: 32px 38px 38px; background: #211f2d;
+  border: 1px solid #a1b4cd38; box-shadow: 0 18px 60px #0004; animation: mu-arrive .2s ease-out }
+.tw-music .mu-overlay h2 { font-size: 37px; margin: 13px 0 17px; font-weight: 600 }
+.tw-music .mu-overlay p { color: #ffffffc9; margin: 0 0 34px; line-height: 1.65 }
+.tw-music .mu-overlay .mu-options { display: flex; justify-content: flex-end; gap: 14px }
+.tw-music .mu-overlay [data-id=exit] { margin-right: auto; background: none; color: #ffafb9; padding: 0 6px }
+/* A single transport is docked under the scrollable content. Expanding
+   it does not remount the list, duplicate playback or decode a second cover. */
+.tw-music .mu-player { transform: translateZ(0); position: absolute; text-align: center; z-index: 2; pointer-events: auto }
+.tw-music .mu-player .mu-track-info {
+  display: flex; flex-direction: column; align-items: stretch; justify-content: center;
+  gap: 0; min-width: 0; text-align: left; padding: 0; border-radius: 7px; position: relative;
+}
+.tw-music .mu-player .mu-track-info:disabled { opacity: 1 }
+.tw-music .mu-track-info { touch-action: none }
+.tw-music .mu-track-info:enabled:active { transform: none; opacity: .81 }
+/* Drag handles already follow the pointer. Avoid a second press transform
+   and a background repaint racing the first frame on release. */
+.tw-music button.mu-deck:enabled:active, .tw-music button[data-id=closeLyrics]:enabled:active {
+  transform: translateZ(0); transition:none; background-color: transparent;
+}
+.tw-music .mu-caption button:not(.mu-track-info) { padding: 0 }
+.tw-music .mu-clock, .tw-music .mu-caption [data-id=levelToggle] { display: none }
+.tw-music:not(.mu-focus) .mu-player {
+  --key: clamp(50px,5.15cqw,78px); --cover: calc(var(--dock) - 28px);
+  display: grid; grid-template-columns: auto var(--cover) minmax(0,1fr); align-items: center;
+  left: var(--start); right: var(--inset); bottom: var(--edge); margin: 0 auto;
+  max-width: 1100px; height: var(--dock); padding: 0 clamp(9px,1.4cqw,24px);
+}
+.tw-music:not(.mu-focus) .mu-player::before {
+  content: ''; position: absolute; inset: 0; z-index: -1; border-radius: 64px;
+  background: linear-gradient(165deg,#ffffff0d,transparent 60%),linear-gradient(#202026dd,#1d1d22dd),var(--mu-tone0,#8f819c);
+  box-shadow: inset 0 1px 1px #ffffff31, inset 0 -1px 1px #ffffff1a, 0 6px 26px #0006;
+}
+.tw-music:not(.mu-focus) [data-id=transport] { display: contents }
+.tw-music:not(.mu-focus) .mu-controls {
+  order: -1; margin: 0 clamp(12px,1.7cqw,24px) 0 -2px; height: 100%; width: auto; justify-content: center;
+}
+.tw-music:not(.mu-focus) .mu-controls button,
+.tw-music:not(.mu-focus) .mu-caption button:not(.mu-track-info) {
+  display: flex; min-width: var(--key); width: var(--key); height: 72px;
+  color: #f8f8fa; padding: 0;
+}
+.tw-music:not(.mu-focus) .mu-controls svg { width: 34px; height: 34px }
+.tw-music:not(.mu-focus) .mu-controls :is([data-id=shuffle],[data-id=repeat]) { color: #ffffffaa }
+.tw-music:not(.mu-focus) .mu-controls [aria-pressed=true] { color: #ff6177 }
+.tw-music:not(.mu-focus) .mu-controls :is([data-id=shuffle],[data-id=repeat]) svg { width: 24px; height: 24px }
+.tw-music:not(.mu-focus) .mu-controls [data-id=toggle] svg { width: 45px; height: 45px }
+.tw-music:not(.mu-focus) .mu-controls [data-id=toggle] .mu-startIcon { width: 49px; height: 49px }
+.tw-music:not(.mu-focus) button.mu-deck {
+  width: var(--cover); height: var(--cover); min-width: 0; border-radius: 9px; margin: 0; touch-action: none;
+  box-shadow: inset 0 0 0 1px #ffffff1a, 0 2px 6px #0003;
+}
+.tw-music:not(.mu-focus):not(.mu-jacket) .mu-deck::before { content: '♫'; color: #fff9; font-size: 33px; font-weight: bold }
+.tw-music:not(.mu-focus) :is(.mu-arm,.mu-disc,.mu-times,[data-id=seek]) { display: none }
+.tw-music:not(.mu-focus) .mu-caption {
+  margin: 0; min-width: 0; height: 100%; display: flex; align-items: center; gap: 0;
+}
+.tw-music:not(.mu-focus) .mu-track-info { height: var(--cover); margin: 0 12px 0 15px; padding-bottom: 4px }
+.tw-music:not(.mu-focus) [data-id=title] { font-size: clamp(18px,1.73cqw,25px); line-height: 1.26; font-weight: 600 }
+.tw-music:not(.mu-focus) .mu-byline { font-size: clamp(16px,1.5cqw,22px); line-height: 1.25; color: #ffffff9c }
+.tw-music:not(.mu-focus) [data-id=album] { display: none }
+.tw-music:not(.mu-focus) .mu-clock {
+  display: block; position: absolute; left: 0; bottom: 0; right: 0; overflow: hidden;
+  height: 3px; background: #ffffff1c; border-radius: 3px;
+}
+.tw-music .mu-clock i { display: block; height: 100%; background: #ffffff92; transform-origin: left; transform: scaleX(0) }
+.tw-music:not(.mu-focus) .mu-caption svg { width: 27px; height: 27px }
+.tw-music:not(.mu-focus) [data-id=showQueue] svg { width: 33px; height: 33px }
+.tw-music [data-id=levelToggle].silent svg { opacity: .5 }
+.tw-music [data-id=levelFlash] { font-size: clamp(15px,1.52cqw,20px); font-weight: 600; color: #fff }
+.tw-music [data-id=levelFlash]:not([hidden]) ~ svg { display: none }
+.tw-music [data-id=levelToggle][aria-expanded=true] { background: #fff1 }
+.tw-music:not(.mu-focus) .mu-volume { display: none }
+.tw-music.mu-loudness:not(.mu-focus) .mu-volume {
+  display: flex; position: absolute; right: 0; bottom: calc(100% + 11px);
+  width: min(450px,96%); margin: 0; padding: 6px 20px 6px 4px; border: 1px solid #fff2;
+  color: #fffe; background: #303034; border-radius: 38px; box-shadow: 0 10px 40px #0006;
+  animation: mu-arrive .2s ease-out;
+}
+.tw-music.mu-loudness [data-id=level] { display: block; font-size: 19px; min-width: 52px; text-align: right }
+.tw-music:not(.mu-focus) .mu-player .mu-state {
+  top: 50%; left: 50%; transform: translate(-50%,-50%); padding: 0; width: 48px;
+  border-radius: 18px; justify-content: center; height: 40px;
+}
+.tw-music:not(.mu-focus) [data-id=status] { display: none }
+.tw-music:not(.mu-focus) [data-id=preview]:not([hidden]) { position: absolute; bottom: 0; max-width:var(--cover); padding:1px 4px; font-size:15px; background: #242429; color: #ffc298 }
+
+.tw-music [data-id=verseBox] {
+  position: absolute; inset: 0; overflow: hidden; touch-action: none; contain: strict;
+  -webkit-mask-image: linear-gradient(to bottom,transparent,#000 16%,#000 78%,transparent);
+  mask-image: linear-gradient(to bottom,transparent,#000 16%,#000 78%,transparent);
+}
+.tw-music [data-id=lines] { position: relative; will-change: transform }
+.tw-music [data-id=lines] > * {
+  display: block; text-align: start; font-size: 37px; line-height: 1.34; letter-spacing: -.55px;
+  white-space: pre-line; overflow-wrap: anywhere; font-weight: 700; width: 100%; min-height: 68px;
+  height: auto; padding: 16px 22px; border-radius: 16px; touch-action: none;
+  color: white; opacity:.41; transition:opacity .22s ease;
+}
+.tw-music [data-id=lines] > button:active { transform: none }
+.tw-music .plain [data-id=lines] > * { opacity:.8; font-size: 32px; font-weight: 500; padding-block: 10px }
+.tw-music [data-id=lines] > [aria-current=true] { opacity:1 }
+.tw-music [data-id=lines] > [aria-current=true] + * { opacity:.57 }
+.tw-music [data-id=follow] {
+  position: absolute; right: 13px; bottom: 12px; height: 65px; padding: 0 22px;
+  background: #fff; color: #141423; box-shadow: 0 6px 20px #05051925; font-size: 21px;
+}
+.tw-music [data-id=verseNotice] {
+  position: absolute; inset: 0; display: flex; flex-direction: column; gap: 20px; align-items: center;
+  justify-content: center; font-size: 29px; color: #fffB;
+}
+.tw-music [data-id=verseNotice] > svg { width: 65px; height: 65px; opacity: .65; stroke-width: 1.5 }
+.tw-music [data-id=retryLines] { background: #ffffff20; color: white; font-size: 23px; padding: 0 24px }
+.tw-music [data-id=queuePanel] { display: flex; flex-direction: column; top: -60px }
+.tw-music .mu-up-head {
+  display: flex; height: 69px; align-items: center; justify-content: space-between;
+  margin: 0 16px 15px; color: #fff;
+}
+.tw-music .mu-up-head h2 { margin: 0; font-size: 33px; font-weight: 600; letter-spacing: -.7px }
+.tw-music [data-id=queueCount] { font-size: 20px; color: #ffffffad; padding: 0 }
+.tw-music [data-id=queueCount]:disabled { opacity: 1 }
+.tw-music [data-id=queueBox] {
+  flex: 1; overflow: hidden; contain: strict; min-height: 0; touch-action: none;
+  -webkit-mask-image: linear-gradient(to bottom,#000 90%,transparent);
+  mask-image: linear-gradient(to bottom,#000 90%,transparent);
+}
+.tw-music [data-id=queueStrip] { height: 100%; position: relative; will-change: transform }
+.tw-music [data-id=queueStrip] .mu-entry {
+  height: 94px; grid-template-columns: 66px minmax(0,1fr) auto; gap: 17px; padding: 0 16px;
+  border-radius: 15px; color: white; animation: none;
+}
+.tw-music [data-id=queueStrip] .mu-entry::after { left: 98px; right: 16px; background: #fff2 }
+.tw-music [data-id=queueStrip] .mu-art { width: 66px; height: 66px; border-radius: 8px }
+.tw-music [data-id=queueStrip] .mu-go { display: none }
+.tw-music [data-id=queueStrip] .mu-copy { font-size: 24px; gap: 0 }
+.tw-music [data-id=queueStrip] :is(.mu-copy bdi:last-child,.mu-length) { font-size: 20px; color: #ffffffac }
+.tw-music [data-id=queueStrip] .now { opacity: 1; background: #ffffff1c }
+.tw-music [data-id=queueStrip] .now::after { display: none }
+.tw-music [data-id=queueStrip] .now .mu-copy bdi:first-child { color: white; font-weight: 600 }
+.tw-music [data-id=queueStrip] :is(.waiting,.pressed) { background: #ffffff33 }
+.tw-music [data-id=queueNotice] {
+  position: absolute; inset: 120px 0 0; display: flex; gap: 16px;
+  color: #ffffffce; align-items: center; justify-content: center; flex-direction: column;
+}
+.tw-music [data-id=queueRetry] { color: white; background: #fff2 }
+@media (prefers-reduced-motion: reduce) {
+  .tw-music.mu-focus .mu-player, .tw-music [data-id=lines] > * { transition: none }
+  .tw-music :is([data-id=queuePanel],[data-id=verses]) { animation: none }
+}
+@keyframes mu-arrive { from { transform: translateY(7px); opacity: .2 } }
+/* Expanded player. At the native aspect ratio its cover, baseline,
+   controls, queue and lyrics share their geometry with the original view. */
+.tw-music.mu-focus .mu-player {
+  top: var(--stage-y); left: var(--stage-x); margin: 0; padding: 0; width: var(--jacket);
+}
+.tw-music.mu-center .mu-player { left: calc((100% - var(--jacket))/2) }
+.tw-music.mu-focus button.mu-deck { width: var(--jacket); height: var(--jacket); touch-action: none }
+.tw-music.mu-focus .mu-caption { margin-top: 2cqh; padding: 0 }
+.tw-music.mu-focus .mu-caption button:not(.mu-track-info) { display: none }
+.tw-music.mu-focus .mu-track-info { height: 8.125cqh }
+.tw-music.mu-focus [data-id=title] { font-size: 3.625cqh; line-height: 4.375cqh }
+.tw-music.mu-focus .mu-byline { font-size: 2.75cqh; line-height: 3.625cqh }
+.tw-music.mu-focus [data-id=seek] { height: 7.25cqh; margin: 0 }
+.tw-music.mu-focus .mu-player .mu-state { top: 14px; left: 14px; color: white; font-size: 16px }
+.tw-music.mu-focus [data-id=seek]::before, .tw-music.mu-focus [data-id=seek] i { top: 2.625cqh }
+.tw-music.mu-focus [data-id=seek] b { top: calc(2.625cqh - 9px) }
+.tw-music.mu-focus .mu-times { margin-top: -2.125cqh; line-height: 2.625cqh; font-size: clamp(13px,2.25cqh,22px) }
+.tw-music.mu-focus .mu-controls { height: 9.625cqh }
+.tw-music.mu-focus .mu-controls button { min-width: 0; max-width: 21%; height: 9.25cqh }
+.tw-music.mu-focus .mu-volume { height: 8.5cqh }
+.tw-music.mu-focus .mu-volume > * { height: 100%; min-width: 0 }
+.tw-music.mu-focus .mu-volume [data-id=level] { display: flex; align-items: center; justify-content: flex-end; width: 49px; font-size: clamp(15px,2.25cqh,22px) }
+.tw-music.mu-focus .mu-volume button { width: min(8.5cqh,19%) }
+.tw-music button[data-id=closeLyrics] {
+  position: absolute; z-index: 2; left: calc(50% - 80px); top: 0; padding: 0;
+  transform: translateZ(0); width: 160px; height: var(--stage-y); touch-action: none; gap: 6px; font-size: 19px; color: #ffffffdf;
+}
+.tw-music [data-id=closeLyrics] svg { width: 24px; height: 24px }
+.tw-music [data-id=focusTools] {
+  will-change:transform; position: absolute; z-index: 2; bottom: 3.25cqh; right: 3.75cqw; display: flex; gap: 13px;
+}
+.tw-music [data-id=focusTools] button { width: 70px; height: min(8.5cqh,80px); color: #ffffffb8; padding: 0 }
+.tw-music [data-id=focusTools] svg { height: 31px; width: 31px }
+.tw-music [data-id=queueToggle] svg { width: 37px; height: 37px }
+.tw-music [data-id=focusTools] [aria-pressed=true] { color: #fff; background: #ffffff32 }
+.tw-music :is([data-id=verses],[data-id=queuePanel]) {
+  position: absolute; right: 3.9cqw; left: calc(var(--jacket) + 10.5cqw); top: 4.25cqh; bottom: 13.625cqh;
+  min-height: 0; animation: mu-arrive .34s ease-out;
+}
+.tw-music .mu-overlay section { width: min(832px,94%); max-height: 94%; overflow: auto }
+.tw-music .mu-overlay .mu-options { flex-wrap: wrap }
+.tw-music .mu-overlay { z-index: 6 }
+.tw-music:not(.mu-focus) .mu-state:has([data-id=preview]:not([hidden])) {
+  background: none;
+}
+.tw-music:not(.mu-focus) .mu-state:has([data-id=preview]:not([hidden])) svg { display: none }
+@container (max-width:1100px) {
+  .tw-music:not(.mu-focus) .mu-controls :is([data-id=repeat],[data-id=shuffle]) { display: none }
+  .tw-music .mu-brand { font-size: 21px }
+  .tw-music .mu-browser [data-id=rows]:not(.mu-gallery) .mu-entry { gap: 12px }
+}
+@container (max-height:760px) {
+  .tw-music nav button { height: clamp(44px,8cqh,60px) }
+  .tw-music .mu-brand, .tw-music [data-id=account] { height: 9.3cqh }
+  .tw-music [data-tab=library] { padding-top: 3px; margin-top: 0 }
+  .tw-music nav svg { width: 23px; height: 23px }
+  .tw-music.mu-focus .mu-volume { margin: 0 -10px }
+}
+@container (max-width:885px) {
+  .tw-music .mu-main { --start: var(--inset) }
+  .tw-music header { transform: translateX(-112%); visibility: hidden; z-index: 5; background: #28282c }
+  .tw-music.mu-nav-open header { visibility: visible; transform: none }
+  .tw-music button[data-id=shade] {
+    display: block; position: absolute; inset: 0; width: 100%; height: 100%; z-index: 4;
+    border-radius: 0; background: #0007;
+  }
+  .tw-music [data-id=menu] { display: flex }
+  .tw-music .mu-toolbar { padding-left: 0; gap: 5px }
+  .tw-music .mu-controls button svg { max-width: 76% }
+  .tw-music [data-id=focusTools] { right: 2cqw; gap: 0 }
+  .tw-music [data-id=focusTools] button { min-width: 48px; width: 56px }
+  .tw-music [data-id=queueStrip] .mu-entry { padding: 0 5px; gap: 8px }
+  .tw-music [data-id=lines] > * { font-size: clamp(23px,3.75cqw,33px) }
+}
+@container (max-width:620px) {
+  .tw-music:not(.mu-focus) .mu-controls [data-id=previous],
+  .tw-music:not(.mu-focus) .mu-caption button:is([data-id=lyrics],[data-id=showQueue]) { display: none }
+  .tw-music .mu-toolbar [data-id=all] { min-width: 54px; padding: 0 12px }
+  .tw-music .mu-toolbar [data-id=all] span { display: none }
+  .tw-music .mu-toolbar [data-id=parent] { font-size: 20px }
+  .tw-music .mu-browser .mu-entry { padding: 0 6px; gap: 8px }
+  .tw-music .mu-browser :is(.now,.waiting)[data-media=songs] .mu-go { left: 6px }
+  .tw-music .mu-options { flex-wrap: wrap; justify-content: center }
+  .tw-music [data-id=notice], .tw-music [data-id=filters] button { font-size: 16px }
+  .tw-music [data-id=filters] button { padding: 0 8px }
+  .tw-music .mu-player .mu-clock { bottom: -3px }
+}
+@container (max-aspect-ratio:1/1) {
+  .tw-music [data-id=centerPose] { --jacket:min(50cqh,82cqw) }
+  .tw-music.mu-focus .mu-player { --jacket: min(50cqh,82cqw); left: calc((100% - var(--jacket))/2) }
+  .tw-music.mu-focus .mu-controls { margin: 0 }
+  .tw-music.mu-focus [data-id=focusTools] { bottom: .5cqh; right: calc(50% - 60px) }
+  .tw-music.mu-focus:not(.mu-center) .mu-player { top: 7cqh; width: 88%; left: 6% }
+  .tw-music.mu-focus:not(.mu-center) button.mu-deck { width: 8cqh; height: 8cqh; margin: 0 }
+  .tw-music.mu-focus:not(.mu-center) .mu-caption { position: absolute; top: 0; left: 10cqh; right: 0; margin: 0 }
+  .tw-music.mu-focus:not(.mu-center) [data-id=transport] { position: absolute; top: 64cqh; width: 100% }
+  .tw-music.mu-focus:not(.mu-center) .mu-volume { display: none }
+  .tw-music :is([data-id=verses],[data-id=queuePanel]) { top: 16cqh; bottom: 30cqh; left: 5%; right: 5% }
+}
+
+.tw-music button[data-id=stopPlayer] {will-change:transform;position:absolute;top:0;left:12px;height:var(--stage-y);padding-inline:15px;z-index:3;color:#fffd;font-size:19px}

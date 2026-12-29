@@ -1,0 +1,172 @@
+#!/usr/bin/python3 -IB
+"""Offline Chromium capability checks. Do not touch any existing browser profile."""
+import contextlib
+import html
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PAGE = r"""<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; media-src 'none'">
+<pre id="caps"></pre>
+<script>
+'use strict';
+const mime = 'audio/mp4; codecs="mp4a.40.2"';
+const result = {
+  secureContext: window.isSecureContext,
+  browser: (navigator.userAgent.match(/(?:Headless)?Chrome\/[.0-9]+/) || ['unknown'])[0],
+  aacCanPlay: document.createElement('audio').canPlayType(mime) || 'unsupported',
+  aacMSE: !!(window.MediaSource && MediaSource.isTypeSupported(mime)),
+  emeAPI: typeof navigator.requestMediaKeySystemAccess === 'function',
+  widevineAAC: 'pending',
+  webgl: 'unavailable'
+};
+function report() {
+  document.getElementById('caps').textContent = JSON.stringify(result);
+}
+report();
+try {
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+  if (gl) {
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    result.webgl = gl.getParameter(gl.VERSION);
+    result.unmasked = !!ext;
+    result.renderer = gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    result.vendor = gl.getParameter(ext ? ext.UNMASKED_VENDOR_WEBGL : gl.VENDOR);
+  }
+} catch (e) { result.webgl = e.name; }
+report();
+(async () => {
+  if (!result.emeAPI) result.widevineAAC = 'no-api';
+  else try {
+    // Capability negotiation only. Never instantiate media keys or open a session.
+    await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+      initDataTypes: ['cenc'], sessionTypes: ['temporary'],
+      distinctiveIdentifier: 'not-allowed', persistentState: 'not-allowed',
+      audioCapabilities: [{contentType: mime}]
+    }]);
+    result.widevineAAC = 'configuration-accepted';
+  } catch (e) { result.widevineAAC = e.name; }
+  report();
+})();
+</script>"""
+
+
+def graphics(caps):
+    name = str(caps.get('renderer', '')).lower()
+    if not name:
+        return 'no-renderer'
+    if re.search('swiftshader|llvmpipe|softpipe|lavapipe|swrast|software rasterizer|software renderer', name):
+        return 'software'
+    if caps.get('unmasked') and re.search('powervr|mali|panfrost|adreno|tegra|radeon|nvidia|virgl', name):
+        return 'gpu-reported'  # Not proof of compositor or audio acceleration.
+    return 'unknown'
+
+
+def parse(text):
+    match = re.search(r'<pre id="caps">(.*?)</pre>', text, re.S)
+    if not match or not match[1]:
+        raise ValueError('missing capability document')
+    result = json.loads(html.unescape(match[1]))
+    result['graphicsEvidence'] = graphics(result)
+    return result
+
+
+def isolate():
+    user = pwd.getpwnam('music')
+    if os.getuid() != 0 or user.pw_uid == 0 or user.pw_gid == 0:
+        raise PermissionError()
+    # Fail closed if the kernel cannot give this one process a private network.
+    if hasattr(os, 'unshare') and hasattr(os, 'CLONE_NEWNET'):
+        os.unshare(os.CLONE_NEWNET)
+    else:
+        import ctypes
+        if ctypes.CDLL(None).unshare(0x40000000) != 0:  # CLONE_NEWNET
+            raise OSError()
+    if {row.split(':')[0].strip() for row in Path('/proc/net/dev').read_text().splitlines()[2:]} - {'lo'}:
+        raise OSError()
+    os.setgroups([])
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+    if os.getuid() != user.pw_uid or os.geteuid() == 0:
+        raise PermissionError()
+    os.umask(0o077)
+    os.chdir('/tmp')
+
+
+def probe(directory, media_only=False):
+    page = directory / 'local.html'
+    page.write_text(PAGE)
+    exe = shutil.which('chromium', path='/usr/bin:/bin')
+    if not exe:
+        raise FileNotFoundError()
+    env = dict(PATH='/usr/bin:/bin', USER='music', LOGNAME='music', LANG='C.UTF-8',
+               HOME=str(directory), TMPDIR=str(directory), XDG_RUNTIME_DIR=str(directory))
+    flags = ['--headless', '--dump-dom', '--virtual-time-budget=10000',
+             '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+             '--disable-component-update', '--disable-sync', '--disable-dev-shm-usage',
+             '--mute-audio', '--disable-audio-output', '--disk-cache-size=1048576',
+             '--user-data-dir=' + str(directory / 'profile')]
+    if media_only:
+        # Only for systems whose normal GPU subprocess crashes before the page opens.
+        flags.extend(['--disable-gpu', '--disable-gpu-shader-disk-cache', '--disable-software-rasterizer'])
+    child = subprocess.Popen([exe, *flags, page.as_uri()], env=env, cwd=directory,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        output, _ = child.communicate(timeout=45)
+        if child.returncode:
+            print('chromium_exit', child.returncode)
+            return 15
+        caps = parse(output)
+        caps['renderNodesRW'] = [p.name for p in Path('/dev/dri').glob('renderD*')
+                                 if p.is_char_device() and os.access(p, os.R_OK | os.W_OK)]
+        caps.update(mode='media-only' if media_only else 'headless', network='isolated', uid=os.getuid())
+        if media_only:
+            caps['graphicsEvidence'] = 'not-tested'
+        print(json.dumps(caps, ensure_ascii=True, sort_keys=True))
+        return 16 if caps.get('widevineAAC') == 'pending' else 0
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+
+
+def main():
+    if sys.argv[1:] == ['--test']:
+        assert graphics({'renderer': 'ANGLE (Google SwiftShader)'}) == 'software'
+        assert graphics({'renderer': 'PowerVR', 'unmasked': True}) == 'gpu-reported'
+        assert graphics({'renderer': 'WebKit WebGL'}) == 'unknown'
+        assert parse('<pre id="caps">{"renderer":"llvmpipe"}</pre>')['graphicsEvidence'] == 'software'
+        print('offline parser and renderer classification passed')
+        return 0
+    if sys.argv[1:] not in ([], ['--media']):
+        return 2
+    try:
+        isolate()
+    except (KeyError, OSError, AttributeError) as exc:
+        print('isolation_failed', type(exc).__name__, getattr(exc, 'errno', None))
+        return 14
+    try:
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='x08-cap-') as temp:
+            return probe(Path(temp), '--media' in sys.argv)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print('probe_failed', type(exc).__name__, getattr(exc, 'errno', None))
+        return 15
+
+
+if __name__ == '__main__':
+    sys.exit(main())

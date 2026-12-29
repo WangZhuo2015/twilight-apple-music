@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+# Run explicitly from the X08C console after configuring native networking.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$(id -u)" = 0 ] && [ "$(uname -m)" = aarch64 ] && [ -c /dev/fb0 ] && [ -e /x08/apps/apple-music ] || exit 2
+test -e /etc/alpine-release
+release=$(cut -d. -f1,2 /etc/alpine-release)
+[ "$release" = 3.25 ] || { echo "需要核对当前 Alpine 版本的软件源"; exit 2; }
+repo=$(mktemp)
+trap 'rm -f "$repo"' EXIT
+for tree in main community; do
+    echo "https://dl-cdn.alpinelinux.org/alpine/v$release/$tree"
+done > "$repo"
+apk --repositories-file "$repo" --no-cache add chromium xvfb py3-xlib xauth dbus py3-dbus openbox pulseaudio pulseaudio-alsa pulseaudio-utils python3 py3-pillow font-wqy-zenhei libpinyin ca-certificates bubblewrap
+dbus-uuidgen --ensure
+dbus-uuidgen --ensure=/etc/machine-id
+mkdir -p /run/dbus
+[ -S /run/dbus/system_bus_socket ] || dbus-daemon --system --fork
+if ! id music >/dev/null 2>&1; then
+    grep -q '^music:' /etc/group || addgroup -S music
+    adduser -S -D -h /home/music -s /sbin/nologin -G music music
+fi
+[ "$(id -u music)" != 0 ] && [ "$(id -gn music)" = music ] || exit 14
+exec /x08/apps/apple-music --check
