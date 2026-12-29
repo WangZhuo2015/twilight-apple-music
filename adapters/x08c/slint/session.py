@@ -4,7 +4,8 @@ import contextlib, json, socket, threading, time
 
 KINDS=('songs','albums','artists','playlists','recent','history','charts')
 SEARCH=('mine','find','findAlbums','findLists')
-ERROR={'login':'请先登录音乐账户','denied':'请检查音乐授权','subscription':'请检查订阅状态',
+ERROR={'unavailable':'该项目暂不可播放，请尝试其他歌曲','notAllowed':'当前账户无法播放此项目',
+       'playback':'播放未能开始，请重试','login':'请先登录音乐账户','denied':'请检查音乐授权','subscription':'请检查订阅状态',
        'limited':'服务繁忙，请稍后再试','missing':'内容已更新，请刷新','network':'网络连接失败',
        'timeout':'请求超时，请重试','unsupported':'当前内容不支持此操作','starting':'正在准备播放'}
 
@@ -33,6 +34,8 @@ class Session:
         self.paused=threading.Event()
         self.revision=self.page_id=self.queue_id=0
         self.track=None
+        self.switch_until=0.
+        self.gap_until=0.
         self.page=None
         self.stack=[]
         self.queue={}
@@ -87,6 +90,8 @@ class Session:
         self.stack.clear()
         self.queue={}
         self.track=None
+        self.switch_until=0.
+        self.gap_until=0.
         self.emit(clear=True)
 
     def load(self,query,revision,push=False):
@@ -99,7 +104,7 @@ class Session:
                 self.reset()
             checked(result)
             if push and self.page:self.stack.append(self.page)
-            if not push and not query.get('offset'):self.stack.clear()
+            if not push and not query.get('offset') and (not self.page or query!=self.page['query']):self.stack.clear()
             self.page_id+=1
             self.page=dict(query=query,rows=result.get('rows',[]),more=result.get('more',0),id=self.page_id)
             # Retain navigation metadata. Evict old cover bytes independently
@@ -119,7 +124,11 @@ class Session:
 
     def thumbs(self,page,refs):
         if self.page is not page:return
-        covers=self.collect(dict(kind='thumbs',refs=refs)).get('covers',{})
+        for delay in (0,.35,.75):
+            if self.end.wait(delay) or self.page is not page:return
+            result=self.music.call('music.collection',dict(kind='thumbs',refs=refs))
+            if result.get('code') not in ('starting','limited'):break
+        covers=checked(result).get('covers',{})
         if self.page is not page or not covers:return
         for r in page['rows']:
             if r['ref'] in covers:r['cover']=covers[r['ref']]
@@ -157,14 +166,49 @@ class Session:
         # MusicKit uses 1 for a single track and 2 for the whole queue.
         # The client uses the Music.app order (off, all, one).
         data['repeat']={0:0,1:2,2:1}.get(data.get('repeat'),0)
-        self.queue=dict(data,id=self.queue_id,generation=track[1],offset=offset or 0)
+        rows=data.get('rows',[])
+        start=rows[0].get('slot',0) if rows else 0
+        self.queue=dict(data,id=self.queue_id,generation=track[1],offset=offset if offset is not None else start)
         self.emit(queue=self.queue)
+
+    def buffering(self,status,now):
+        # Chrome can publish Paused(new title, old time) and then Stopped
+        # between two live generations. Keep the transport mounted during this
+        # gap, but never let an old command operate on the incoming song.
+        if not self.track or not status.get('active') or status.get('status')=='Playing':
+            self.gap_until=0.
+            if not self.track or not status.get('active') or status.get('generation')!=self.track[1]:
+                self.switch_until=0.
+            return False
+        if status.get('status')=='Stopped':
+            if not self.gap_until:self.gap_until=now+9
+            return now<self.gap_until
+        self.gap_until=0.
+        return now<self.switch_until and (status.get('generation')!=self.track[1] or not status.get('position'))
 
     def poll(self):
         previous=None
+        waiting=False
+        clock_deadline=0.
         while not self.end.is_set():
             try:
                 status=self.music.call('music.status',{})
+                # Ignore the brief MSE sample with no finite clock. A real
+                # unbounded stream is still presented after the grace period.
+                now=time.monotonic()
+                if status.get('status')=='Playing' and not status.get('length'):
+                    if not clock_deadline:clock_deadline=now+.65
+                    if now<clock_deadline:
+                        self.end.wait(.08)
+                        continue
+                else:clock_deadline=0.
+                pending=self.buffering(status,now)
+                if waiting!=pending:
+                    waiting=pending
+                    self.emit(buffering=waiting)
+                if pending:
+                    self.end.wait(.12)
+                    continue
                 track=(status.get('playerId'),status['generation']) if status.get('generation') else None
                 different=self.track!=track
                 if different:
@@ -178,7 +222,7 @@ class Session:
                     self.schedule('detail',self.details,track)
                     self.schedule('queue',self.queued,track)
             except (ValueError,OSError):pass
-            self.end.wait(.32)
+            self.end.wait(.12 if self.switch_until>time.monotonic() else .25)
 
     def catalog(self,op,value,revision):
         if revision!=self.revision:return
@@ -217,6 +261,8 @@ class Session:
             return
         if track!=self.track or not track:return
         gen=track[1]
+        if op in ('next','previous','jump'):
+            self.switch_until=time.monotonic()+9
         if op=='jump':
             self.collect(dict(kind='jump',slot=val['slot'],ref=val['ref'],generation=gen))
         elif op in ('repeat','shuffle'):
@@ -228,7 +274,11 @@ class Session:
         elif op in ('toggle','next','previous','seek','volume'):
             args=dict(action=op)
             if op in ('seek','volume'):args['value']=val*(100 if op=='volume' else 1)
-            self.music.call('music.control',args)
+            if op=='toggle':self.switch_until=0.
+            try:self.music.call('music.control',args)
+            except ValueError:
+                self.switch_until=0.
+                raise
 
     def compose(self,raw):
         self.emit(raw=raw,words=self.keyboard.call('ime.query',dict(raw=raw)) if raw else [])

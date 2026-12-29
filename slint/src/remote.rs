@@ -59,6 +59,7 @@ struct Cursor {
 }
 pub struct Client {
     replies: mpsc::Receiver<(Value, Assets)>,
+    staged: Option<(Instant, Value, Assets)>,
     sender: mpsc::Sender<Value>,
     cursor: Rc<RefCell<Cursor>>,
     rows: Vec<Song>,
@@ -131,6 +132,12 @@ impl Client {
         let (tx, c, w) = (sender.clone(), cursor.clone(), ui.as_weak());
         ui.on_command(move |op, f| {
             let Some(ui) = w.upgrade() else { return };
+            if ui.get_buffering() && op != "volume" {
+                return;
+            }
+            if matches!(op.as_str(), "next" | "previous") {
+                ui.set_backwards(op == "previous");
+            }
             let arg = match op.as_str() {
                 "shuffle" => json!((!ui.get_shuffle()) as u8),
                 "repeat" => json!((ui.get_repeat_mode() + 1) % 3),
@@ -154,6 +161,7 @@ impl Client {
         });
         Self {
             replies,
+            staged: None,
             sender,
             cursor,
             rows: vec![],
@@ -165,9 +173,28 @@ impl Client {
         }
     }
     pub fn drain(&mut self, ui: &Player, state: &State) {
+        // Coalesce a verified song change with cached artwork and queue
+        // replies. Never sleep the input loop waiting for network artwork.
+        if let Some((until, _, _)) = &self.staged {
+            if Instant::now() < *until {
+                return;
+            }
+            let (_, v, assets) = self.staged.take().unwrap();
+            self.accept(ui, &mut state.borrow_mut(), v, assets);
+        }
         loop {
             match self.replies.try_recv() {
-                Ok((v, assets)) => self.accept(ui, &mut state.borrow_mut(), v, assets),
+                Ok((v, assets)) => {
+                    let incoming = v["status"]["generation"].as_u64().unwrap_or(0);
+                    if incoming != 0
+                        && incoming != self.cursor.borrow().generation
+                        && ui.get_expanded()
+                    {
+                        self.staged = Some((Instant::now() + Duration::from_millis(96), v, assets));
+                        break;
+                    }
+                    self.accept(ui, &mut state.borrow_mut(), v, assets);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
                     ui.set_closing(true);
@@ -235,6 +262,7 @@ impl Client {
             ui.set_loaded(false);
             ui.set_playing(false);
             ui.set_live_track(false);
+            ui.set_buffering(false);
             ui.set_playable(false);
             ui.set_current(Song::default());
             ui.set_expanded(false);
@@ -255,6 +283,9 @@ impl Client {
         }
         if let Some(x) = v["busy"].as_bool() {
             ui.set_busy(x);
+        }
+        if let Some(x) = v["buffering"].as_bool() {
+            ui.set_buffering(x);
         }
         if let Some(x) = v["working"].as_bool() {
             ui.set_working(x);
@@ -339,7 +370,9 @@ impl Client {
                     .map(|i| self.rows[i].cover.clone())
                     .unwrap_or_else(|| Image::from_rgb8(art::jacket(k, 416)));
                 ui.set_art(image);
-                ui.set_wash(art::wash(k));
+                if !live {
+                    ui.set_wash(art::wash(k));
+                }
                 ui.set_queue(model(vec![]));
                 ui.set_order_label("待播列表".into());
                 ui.set_queue_more(0);
@@ -430,9 +463,6 @@ impl Client {
             let mut song = ui.get_current();
             song.album = title(&a["album"]).into();
             ui.set_current(song);
-            if assets.contains_key("art") || a.get("tones").is_some() {
-                self.artwork_revision += 1;
-            }
             if let Some(px) = assets.remove("art") {
                 ui.set_art(Image::from_rgb8(px));
             }

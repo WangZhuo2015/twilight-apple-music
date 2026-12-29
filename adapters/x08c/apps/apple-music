@@ -30,6 +30,9 @@ URL = 'https://music.apple.com/'
 HOME = Path('/home/music')
 EVENT = struct.Struct('llHHi')
 HERE = Path(__file__).resolve().parent
+# Standalone Slint deployments share the installed catalog and browser.
+if Path(__file__).name == 'slint-kiosk':
+    HERE = Path('/x08/twilight/bin')
 # Keep the kiosk and its matching toolbar in the same release. The board
 # helpers belong to R8 and are pinned when this overlay is installed.
 BOARD = Path('/x08/apps') if HERE == Path('/x08/twilight/bin') else HERE
@@ -1572,6 +1575,17 @@ class TwilightSeat:
         if self.native and self.catalog:
             capability={'seek':'SetPosition','previous':'Previous','next':'Next','toggle':'PlayPause'}[action]
             if capability not in current['enabled']:return b'unsupported'
+            if action=='toggle' and current['status']=='Paused' and current.get('length',0) in (0,604800):
+                # A paused Chrome session can lose its finite clock. MusicKit
+                # cannot validate that duration. Recheck the private player's
+                # identity and send a single idempotent Play, never PlayPause.
+                now=player.read()
+                if (not now or now['status']!='Paused' or 'PlayPause' not in now['enabled']
+                        or any(now.get(k)!=current.get(k) for k in ('track','service','title','artist','length'))):
+                    return b'changed'
+                try:player.rpc('org.mpris.MediaPlayer2.Player','Play')
+                except Exception:return b'unsupported'
+                return None
             error=self.catalog.transport(action,value,current)
             if not error and action=='seek':
                 # The actual seek can land after the acknowledgement.
@@ -1611,6 +1625,13 @@ class TwilightSeat:
                 break
             self.wait_for_snapshot(delay)
             current=player.read()
+        # Preserve the verified clock across a pause of this exact item.
+        # Leave the advertised capabilities intact, including a disabled seek.
+        if (current and current.get('status')=='Paused' and current.get('length') in (0,604800)
+                and previous.get('title') and previous.get('track') and previous.get('service')
+                and 0<previous.get('length',0)<604800
+                and all(current.get(k)==previous.get(k) for k in ('track','service','title','artist'))):
+            current=dict(current,length=previous['length'],pos=previous['pos'])
         return current
 
     def waiting_for_title(self,previous,current,now):

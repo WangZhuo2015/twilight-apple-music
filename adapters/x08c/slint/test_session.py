@@ -59,6 +59,79 @@ class Checks(unittest.TestCase):
             self.assertEqual(m.calls,[])
             s.close()
 
+    def test_buffering_is_bounded_and_only_for_live_players(self):
+        wire,peer=socket.socketpair()
+        with wire,peer:
+            m=Music()
+            s=Session(wire,m,m)
+            s.track=('test',3)
+            s.switch_until=20
+            pending=dict(active=True,status='Paused',generation=4,position=8)
+            self.assertTrue(s.buffering(pending,10))
+            gap=dict(active=True,status='Stopped')
+            self.assertTrue(s.buffering(gap,11))
+            self.assertTrue(s.buffering(gap,18))
+            self.assertFalse(s.buffering(gap,20))
+            self.assertFalse(s.buffering(dict(pending,status='Playing'),21))
+            self.assertEqual(s.switch_until,0)
+            self.assertFalse(s.buffering(dict(gap,active=False),22))
+            self.assertFalse(s.buffering(dict(pending,generation=3),23))
+            s.close()
+
+    def test_queue_cursor_and_modes(self):
+        class LaterPage(Music):
+            def call(self,op,args):
+                if args.get('kind')=='queue':
+                    return dict(code='ok',rows=[dict(row(3),slot=18)],position=18,total=19,repeat=1,shuffle=1)
+                return super().call(op,args)
+        wire,peer=socket.socketpair()
+        with wire,peer:
+            m=LaterPage()
+            s=Session(wire,m,m)
+            s.track=('test',3)
+            s.queued(s.track)
+            self.assertEqual(s.queue['offset'],18)
+            self.assertEqual(s.queue['repeat'],2)
+            self.assertEqual(s.queue['shuffle'],1)
+            s.queued(('old',3),0)
+            self.assertEqual(s.queue['offset'],18)
+            s.close()
+
+    def test_pause_preserves_only_matching_clock(self):
+        import runpy
+        from types import SimpleNamespace
+        kiosk=runpy.run_path(str(Path(__file__).resolve().parents[1]/'apps/apple-music'))
+        seat=SimpleNamespace(native=True)
+        prev=dict(service='local',track='track',title='曲目',artist='海岸',length=212,pos=56,status='Playing')
+        pause=dict(prev,status='Paused',length=604800,pos=0,enabled={'PlayPause'})
+        def read(**fields):
+            p=SimpleNamespace(read=lambda:dict(pause,**fields))
+            return kiosk['TwilightSeat'].snapshot(seat,p,prev)
+        self.assertEqual(read()['pos'],56)
+        self.assertEqual(read(length=0)['length'],212)
+        self.assertNotIn('SetPosition',read()['enabled'])
+        for k in ('service','track','title','artist'):
+            self.assertEqual(read(**{k:'different'})['pos'],0)
+        self.assertEqual(read(status='Playing')['pos'],0)
+
+    def test_resume_fallback_rechecks_the_private_player(self):
+        import runpy
+        from types import SimpleNamespace
+        kiosk=runpy.run_path(str(Path(__file__).resolve().parents[1]/'apps/apple-music'))
+        seat=SimpleNamespace(native=True,catalog=True,generation=4)
+        state=dict(service='local',track='track',title='曲目',artist='海岸',length=0,status='Paused',enabled={'PlayPause'})
+        calls=[]
+        player=SimpleNamespace(read=lambda:state.copy(),rpc=lambda *args:calls.append(args))
+        def toggle():
+            return kiosk['TwilightSeat'].change(seat,b'["toggle", null, 4]',player,state)
+        self.assertIsNone(toggle())
+        self.assertEqual(calls,[('org.mpris.MediaPlayer2.Player','Play')])
+        player.read=lambda:dict(state,status='Playing')
+        self.assertEqual(toggle(),b'changed')
+        player.read=lambda:dict(state,track='other')
+        self.assertEqual(toggle(),b'changed')
+        self.assertEqual(len(calls),1)
+
     @unittest.skipUnless(os.environ.get('SLINT_TEST_PLAYER'),'set SLINT_TEST_PLAYER to the built executable')
     def test_window(self):
         player=os.environ['SLINT_TEST_PLAYER']

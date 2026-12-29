@@ -38,3 +38,4 @@ i-slint-core = { version = "=1.19.1", default-features = false, features = ["ima
 memmap2 = "0.9"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+i-slint-renderer-software = { version = "=1.19.1", default-features = false, features = ["experimental"] }

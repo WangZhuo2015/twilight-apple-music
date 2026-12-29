@@ -67,6 +67,12 @@ def run(args):
             sys.path.insert(0,str(Path(__file__).resolve().parent))
             import music, keyboard, volume_control
             from session import Session
+            companion=executable.with_name('slint-kiosk')
+            if companion.exists():
+                info=companion.lstat()
+                require(info.st_uid==0 and stat.S_ISREG(info.st_mode) and not info.st_mode&0o022
+                        and os.access(companion,os.X_OK),'untrusted kiosk')
+                music.KIOSK=companion
             require(not list(Path('/tmp').glob('music-*/audio')),'another player is active')
             class ForegroundMusic(music.Music):
                 def _acquire(self,contexts):

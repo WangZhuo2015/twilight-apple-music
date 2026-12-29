@@ -109,6 +109,8 @@ export component Player inherits Window {
     in property <bool> shuffle;
     in property <int> repeat-mode;
     in property <bool> direct-paint;
+    in property <bool> backwards;
+    private property <float> placement: direct-paint ? (expanded ? 1 : 0) : movement;
     in property <bool> device;
     in property <bool> gallery;
     in property <bool> artist-grid;
@@ -119,6 +121,7 @@ export component Player inherits Window {
     in property <bool> has-back;
     in property <bool> has-more;
     in property <bool> working;
+    in property <bool> buffering;
     in property <bool> live-track;
     in property <bool> can-seek: true;
     in property <bool> can-next: true;
@@ -498,10 +501,10 @@ export component Player inherits Window {
         }
     }
     if root.dock-ready: Rectangle {
-        x: (root.left + 16px)*(1 - root.movement) + root.edge*root.movement + root.follow-x;
-        y: (root.dock-y + 15px)*(1 - root.movement) + root.top*root.movement + root.follow-y;
-        width: 64px + (root.jacket - 64px) * root.movement; height: self.width;
-        border-radius: 11px + root.movement*9px; clip: true;
+        x: (root.left + 16px)*(1 - root.placement) + root.edge*root.placement + root.follow-x;
+        y: (root.dock-y + 15px)*(1 - root.placement) + root.top*root.placement + root.follow-y;
+        width: 64px + (root.jacket - 64px) * root.placement; height: self.width;
+        border-radius: 11px + root.placement*9px; clip: true;
         Image { width: 100%; height: 100%; source: root.art; image-fit: cover; }
         TouchArea { mouse-cursor: pointer;
             private property <length> from-x;
@@ -535,6 +538,12 @@ export component Player inherits Window {
     // fall through to a lyric, a row or transport controls on the new page.
     if root.in-motion: TouchArea {
         clicked=>{root.expanded = !root.expanded;}
+    }
+    if root.buffering: Rectangle {
+        y: root.expanded ? 17px : root.dock-y - 51px;
+        x: root.expanded ? root.edge + (root.jacket - 136px)/2 : root.left;
+        width: 136px; height: 34px; border-radius: 17px; background: #231820df;
+        Label { text: "正在缓冲…"; horizontal-alignment: center; font-size: 16px; }
     }
     if root.expanded && (root.source-label == "无声预览" || root.access-preview): Label {
         text: root.access-preview ? "试听" : "无声预览"; color: #ffffff85; font-size: 14px; x: 24px; y: 10px; height: 26px;

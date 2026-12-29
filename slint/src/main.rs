@@ -458,6 +458,7 @@ fn setup(ui: &Player, lrc: Option<PathBuf>) -> (State, Timer) {
         }
         match op.as_str() {
             "next" | "previous" => {
+                ui.set_backwards(op == "previous");
                 let n = s.rows.len();
                 let i = order(&ui, &s)[if op == "next" { 1 % n } else { n - 1 }];
                 current(&ui, &mut s, i);
@@ -507,7 +508,7 @@ fn setup(ui: &Player, lrc: Option<PathBuf>) -> (State, Timer) {
         }
         let dt = s.timer.elapsed().as_secs_f32();
         s.timer = Instant::now();
-        if ui.get_playing() {
+        if ui.get_playing() && !ui.get_buffering() {
             let t = ui.get_elapsed() + dt;
             if s.mode == "review" && t >= ui.get_current().seconds {
                 if ui.get_repeat_mode() == 2 {

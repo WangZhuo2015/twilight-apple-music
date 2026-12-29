@@ -40,35 +40,144 @@ fn blit(dst: &mut [u8], src: &[u8]) {
         d.copy_from_slice(&[s[0], s[1], s[2], 255]);
     }
 }
-// Crossfade the previous committed surface. Slint keeps its opaque, reusable
-// buffer untouched. Do one full final copy even when the last tick is idle.
-fn dissolve(out: &mut [u8], old: &[u8], new: &[u8], a: u8) {
-    assert_eq!(out.len(), old.len());
+// Move opaque layers. At every output pixel there is exactly one owner,
+// even half-way through an interrupted transition. The plane is rotated:
+// vertical movement in the UI is horizontal in each scanline.
+#[derive(Copy, Clone)]
+enum Motion {
+    Sheet(bool),
+    Cover(bool),
+}
+// Change only the ambient light. Old text is never sampled. Rotate
+// the small gradient once per song instead of scaling it on every tick.
+fn ambient(wash: &SharedPixelBuffer<Rgb8Pixel>) -> Vec<u8> {
+    if (wash.width(), wash.height()) != (192, 120) {
+        return vec![];
+    }
+    let mut out = vec![0; WIDTH * HEIGHT * 3];
+    for y in 0..HEIGHT {
+        let x = (HEIGHT - 1 - y) * 192 / HEIGHT;
+        let row = &mut out[y * WIDTH * 3..(y + 1) * WIDTH * 3];
+        for (i, dst) in row.chunks_exact_mut(3).enumerate() {
+            let at = (i * 120 / WIDTH * 192 + x) * 3;
+            dst.copy_from_slice(&wash.as_bytes()[at..at + 3]);
+        }
+    }
+    out
+}
+fn light(out: &mut [u8], new: &[u8], washes: &[Vec<u8>; 2], t: f32) {
     assert_eq!(out.len(), new.len());
+    let [a, b] = washes;
+    if a.len() != out.len() || b.len() != out.len() {
+        out.copy_from_slice(new);
+        return;
+    }
+    let weight = ((1. - t) * 255.).round() as u8;
     let mut i = 0;
     #[cfg(target_arch = "aarch64")]
-    // Load and store complete 16-byte chunks only. Each lane is a convex
-    // combination of two bytes in 16 bits with rounding on narrow.
+    // The check above and the equal-sized render buffers bound all loads.
     unsafe {
         use std::arch::aarch64::*;
-        let l = vdup_n_u8(255 - a);
-        let r = vdup_n_u8(a);
+        let w = vdup_n_u8(weight);
         while i + 16 <= out.len() {
-            let x = vld1q_u8(old.as_ptr().add(i));
-            let y = vld1q_u8(new.as_ptr().add(i));
-            let lo = vmlal_u8(vmull_u8(vget_low_u8(x), l), vget_low_u8(y), r);
-            let hi = vmlal_u8(vmull_u8(vget_high_u8(x), l), vget_high_u8(y), r);
+            let x = vld1q_u8(a.as_ptr().add(i));
+            let y = vld1q_u8(b.as_ptr().add(i));
+            let n = vld1q_u8(new.as_ptr().add(i));
+            let d = vabdq_u8(x, y);
+            let z = vcombine_u8(
+                vrshrn_n_u16::<8>(vmull_u8(vget_low_u8(d), w)),
+                vrshrn_n_u16::<8>(vmull_u8(vget_high_u8(d), w)),
+            );
+            let adjusted = vbslq_u8(vcgtq_u8(x, y), vqaddq_u8(n, z), vqsubq_u8(n, z));
             vst1q_u8(
                 out.as_mut_ptr().add(i),
-                vcombine_u8(vrshrn_n_u16::<8>(lo), vrshrn_n_u16::<8>(hi)),
+                vbslq_u8(vceqq_u8(n, y), adjusted, n),
             );
             i += 16;
         }
     }
-    for j in i..out.len() {
-        out[j] = ((old[j] as u16 * (255 - a) as u16 + new[j] as u16 * a as u16 + 128) >> 8) as u8;
+    while i < out.len() {
+        out[i] = if new[i] == b[i] {
+            ((a[i] as u32 * weight as u32 + b[i] as u32 * (256 - weight as u32) + 128) >> 8) as u8
+        } else {
+            new[i]
+        };
+        i += 1;
     }
 }
+fn compose(out: &mut [u8], old: &[u8], new: &[u8], motion: Motion, t: f32, washes: &[Vec<u8>; 2]) {
+    let stride = WIDTH * 3;
+    match motion {
+        Motion::Sheet(open) => {
+            let (base, sheet) = if open { (old, new) } else { (new, old) };
+            let top = ((if open { 1. - t } else { t }) * WIDTH as f32).round() as usize * 3;
+            for ((dst, bg), fg) in out
+                .chunks_exact_mut(stride)
+                .zip(base.chunks_exact(stride))
+                .zip(sheet.chunks_exact(stride))
+            {
+                dst[..top].copy_from_slice(&bg[..top]);
+                dst[top..].copy_from_slice(&fg[..stride - top]);
+            }
+        }
+        Motion::Cover(back) => {
+            // Only the artwork moves. Never blend two song names or queues.
+            light(out, new, washes, t);
+            let size = 416;
+            let y = 55;
+            let x = 96;
+            let shift = (t * size as f32).round() as usize;
+            for i in 0..size {
+                let pos = if back { size + i - shift } else { i + shift };
+                let img = if (pos < size) == back { new } else { old };
+                let from = (HEIGHT - 1 - x - (pos % size)) * stride + y * 3;
+                let to = (HEIGHT - 1 - x - i) * stride + y * 3;
+                out[to..to + size * 3].copy_from_slice(&img[from..from + size * 3]);
+            }
+        }
+    }
+}
+// Let the outgoing card respond on the next refresh even if text layout,
+// artwork or the browser make preparing its replacement take several ticks.
+// The rendering thread never shares a writable plane with this worker.
+fn depart(out: &mut [u8], old: &[u8], effect: Motion, step: usize) {
+    let stride = WIDTH * 3;
+    match effect {
+        Motion::Sheet(open) => {
+            let n = step.min(24) * 3;
+            for (dst, src) in out.chunks_exact_mut(stride).zip(old.chunks_exact(stride)) {
+                if open {
+                    dst[..stride - n].copy_from_slice(&src[n..]);
+                    dst[stride - n..].copy_from_slice(&src[stride - n..]);
+                } else {
+                    dst[n..].copy_from_slice(&src[..stride - n]);
+                    dst[..n].copy_from_slice(&src[..n]);
+                }
+            }
+        }
+        Motion::Cover(back) => {
+            let n = step.min(48);
+            out.copy_from_slice(old);
+            for i in 0usize..416 {
+                let source = if back {
+                    i.checked_sub(n)
+                } else {
+                    (i + n < 416).then_some(i + n)
+                };
+                let a = (HEIGHT - 1 - 96 - source.unwrap_or(if back { 0 } else { 415 })) * stride
+                    + 55 * 3;
+                let b = (HEIGHT - 1 - 96 - i) * stride + 55 * 3;
+                let from = if source.is_some() {
+                    a
+                } else {
+                    (HEIGHT - 1 - 92) * stride + 55 * 3
+                };
+                out[b..b + 416 * 3].copy_from_slice(&old[from..from + 416 * 3]);
+            }
+        }
+    }
+}
+
 struct Film {
     bytes: Vec<u8>,
     log: String,
@@ -152,6 +261,9 @@ pub fn run(review: bool, record: bool, trace: bool) {
         log: String::new(),
         capture: record,
     };
+    // Optional timings only. Never send pixels, text, identifiers or input coordinates.
+    let mut timings = std::env::var_os("TWILIGHT_TIMINGS")
+        .map(|_| std::io::BufWriter::new(channel("TWILIGHT_TIMINGS")));
     let mut start = Instant::now();
     let mut due = start;
     let mut first = true;
@@ -168,8 +280,11 @@ pub fn run(review: bool, record: bool, trace: bool) {
             ),
         )
     };
+    let mut last_wash = ui.get_wash();
+    let mut washes = [vec![], vec![]];
     let mut previous = presentation_key(&client);
-    let mut fade: Option<(Instant, f32)> = None;
+    let mut motion: Option<(Instant, Motion)> = None;
+    let mut lead = 0.;
     'frames: loop {
         let now = Instant::now();
         if now < due {
@@ -180,7 +295,11 @@ pub fn run(review: bool, record: bool, trace: bool) {
             break;
         }
         if let Some(client) = client.as_mut() {
-            client.drain(&ui, &state);
+            // A backdrop or lyrics response arriving mid-slide must not
+            // re-layout the moving surface. Delivery is bounded by one slide.
+            if motion.is_none() {
+                client.drain(&ui, &state);
+            }
             if client.hold {
                 incoming = None;
                 while let Ok(msg) = rx.try_recv() {
@@ -197,7 +316,7 @@ pub fn run(review: bool, record: bool, trace: bool) {
                 ui.window().request_redraw();
                 client.repaint = false;
                 first = true;
-                fade = None;
+                motion = None;
             }
         }
         let at = start.elapsed().as_millis() as u64;
@@ -233,62 +352,160 @@ pub fn run(review: bool, record: bool, trace: bool) {
         }
         platform::update_timers_and_animations();
         let view = presentation_key(&client);
-        let transition = !first && view != previous;
+        let sheet = view.0 != previous.0;
+        let transition = !first && (sheet || (view.0 && view.1 != previous.1 && motion.is_none()));
         if transition {
-            prior.copy_from_slice(if fade.is_some() {
+            prior.copy_from_slice(if motion.is_some() {
                 &mixed
             } else {
                 screen.buf.as_bytes()
             });
-            fade = Some((begin, if view.0 == previous.0 { 0.225 } else { 0.195 }));
+            let effect = if sheet {
+                Motion::Sheet(view.0)
+            } else {
+                Motion::Cover(ui.get_backwards())
+            };
+            motion = Some((begin, effect));
         }
+        let incoming_wash = ui.get_wash();
+        let tint = transition && !sheet && incoming_wash != last_wash;
+        let colors = tint.then(|| (last_wash.to_rgb8(), incoming_wash.to_rgb8()));
+        last_wash = incoming_wash;
         previous = view;
         let mut changed = false;
         let mut paint = 0;
         let mut area = 0;
-        screen.w.draw_if_needed(|r| {
-            r.set_rendering_rotation(RenderingRotation::Rotate270);
-            let dirty = r.render(screen.buf.make_mut_slice(), WIDTH);
-            paint = begin.elapsed().as_micros();
-            if fade.is_some() {
-                return;
-            }
-            let src = screen.buf.as_bytes();
-            for (o, s) in dirty.iter() {
-                let x = o.x as usize;
-                let y = o.y as usize;
-                let w = s.width as usize;
-                let h = s.height as usize;
-                assert!(x + w <= WIDTH && y + h <= HEIGHT);
-                area += w * h;
-                for j in y..y + h {
-                    let a = j * WIDTH + x;
-                    let b = a + w;
-                    blit(&mut plane[a * 4..b * 4], &src[a * 3..b * 3]);
+        let mut frame_begin = begin;
+        if transition {
+            let effect = motion.unwrap().1;
+            let flags = (
+                view.0 as u8,
+                ui.get_show_queue() as u8,
+                ui.get_playing() as u8,
+                ui.get_current().id,
+                ui.get_offset(),
+            );
+            let (tx, rx) = mpsc::channel();
+            let (stamp, count) = std::thread::scope(|scope| {
+                let (old, stage, dest, log, rec) =
+                    (&prior, &mut mixed, &mut plane, &mut timings, &mut film);
+                let worker = scope.spawn(move || {
+                    let mut next = Instant::now();
+                    let mut n = 0;
+                    loop {
+                        let tick = Instant::now();
+                        n += 1;
+                        depart(stage, old, effect, n * 2);
+                        blit(dest, stage);
+                        let t = start.elapsed().as_micros() as u64;
+                        let cost = tick.elapsed().as_micros();
+                        if let Some(out) = log.as_mut() {
+                            let _ = writeln!(
+                                out,
+                                "{t} 0 {cost} {} {} {} {} {} 1",
+                                WIDTH * HEIGHT,
+                                flags.0,
+                                flags.1,
+                                flags.2,
+                                (n == 1) as u8
+                            );
+                        }
+                        if trace {
+                            rec.add(t, stage);
+                            rec.log += &format!(
+                                "frame {t} 0 {cost} {} {} {} {} {:.1} {}\n",
+                                WIDTH * HEIGHT,
+                                flags.0,
+                                flags.1,
+                                flags.3,
+                                flags.4,
+                                tick.elapsed().as_micros()
+                            );
+                        }
+                        next += STEP;
+                        if n >= 12
+                            || rx.recv_timeout(next.saturating_duration_since(Instant::now()))
+                                != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            return (next, n);
+                        }
+                    }
+                });
+                screen.w.draw_if_needed(|r| {
+                    r.set_rendering_rotation(RenderingRotation::Rotate270);
+                    r.render_into_buffer(&mut texture::Canvas(screen.buf.make_mut_slice()));
+                });
+                washes = if let Some((Some(a), Some(b))) = colors {
+                    [ambient(&a), ambient(&b)]
+                } else {
+                    [vec![], vec![]]
+                };
+                paint = begin.elapsed().as_micros();
+                let _ = tx.send(());
+                worker.join().unwrap()
+            });
+            // Continue from the exact last published position.
+            std::thread::sleep(stamp.saturating_duration_since(Instant::now()));
+            frame_begin = Instant::now();
+            due = frame_begin;
+            lead = match effect {
+                Motion::Sheet(true) => {
+                    std::mem::swap(&mut prior, &mut mixed);
+                    0.
                 }
+                Motion::Sheet(false) => (count * 2) as f32 / 800.,
+                Motion::Cover(_) => (count * 2) as f32 / 416.,
+            };
+            if trace {
+                film.log += &format!("layout {at} {paint} {count}\n");
             }
-            if first && area != WIDTH * HEIGHT {
-                blit(&mut plane, src);
-                area = WIDTH * HEIGHT;
-            }
-            changed = area != 0;
-        });
-        if let Some((from, seconds)) = fade {
-            // The first layout may take several refresh periods. Starting
-            // the blend before layout would skip the beginning of the fade.
-            let stamp = if transition { Instant::now() } else { from };
-            fade = Some((stamp, seconds));
-            let t = (0.10 + stamp.elapsed().as_secs_f32() / seconds).min(1.);
-            let weight = t * t * (3. - 2. * t);
+        } else if motion.is_none() {
+            screen.w.draw_if_needed(|r| {
+                r.set_rendering_rotation(RenderingRotation::Rotate270);
+                let dirty = r.render_into_buffer(&mut texture::Canvas(screen.buf.make_mut_slice()));
+                paint = begin.elapsed().as_micros();
+
+                let src = screen.buf.as_bytes();
+                for (o, s) in dirty.iter() {
+                    let x = o.x as usize;
+                    let y = o.y as usize;
+                    let w = s.width as usize;
+                    let h = s.height as usize;
+                    assert!(x + w <= WIDTH && y + h <= HEIGHT);
+                    area += w * h;
+                    for j in y..y + h {
+                        let a = j * WIDTH + x;
+                        let b = a + w;
+                        blit(&mut plane[a * 4..b * 4], &src[a * 3..b * 3]);
+                    }
+                }
+                if first && area != WIDTH * HEIGHT {
+                    blit(&mut plane, src);
+                    area = WIDTH * HEIGHT;
+                }
+                changed = area != 0;
+            });
+        }
+        if let Some((from, effect)) = motion {
+            let stamp = if transition { frame_begin } else { from };
+            motion = Some((stamp, effect));
+            let frames = if matches!(effect, Motion::Sheet(_)) {
+                20.
+            } else {
+                15.
+            };
+            let t = ((1. + stamp.elapsed().as_secs_f32() * 60.) / frames).min(1.);
             if t >= 1. {
-                fade = None;
+                motion = None;
                 blit(&mut plane, screen.buf.as_bytes());
             } else {
-                dissolve(
+                compose(
                     &mut mixed,
                     &prior,
                     screen.buf.as_bytes(),
-                    (weight * 255.).round() as u8,
+                    effect,
+                    lead + (1. - lead) * t * t * (3. - 2. * t),
+                    &washes,
                 );
                 blit(&mut plane, &mixed);
             }
@@ -301,12 +518,25 @@ pub fn run(review: bool, record: bool, trace: bool) {
             first = false;
             println!("ready");
         }
+        if changed && let Some(out) = timings.as_mut() {
+            let _ = writeln!(
+                out,
+                "{} {paint} {} {area} {} {} {} {} {}",
+                start.elapsed().as_micros(),
+                frame_begin.elapsed().as_micros(),
+                ui.get_expanded() as u8,
+                ui.get_show_queue() as u8,
+                ui.get_playing() as u8,
+                transition as u8,
+                motion.is_some() as u8
+            );
+        }
         if changed && trace {
             let t = start.elapsed().as_micros() as u64;
-            let cost = begin.elapsed().as_micros();
+            let cost = frame_begin.elapsed().as_micros();
             film.add(
                 t,
-                if fade.is_some() {
+                if motion.is_some() {
                     &mixed
                 } else {
                     screen.buf.as_bytes()
@@ -318,7 +548,7 @@ pub fn run(review: bool, record: bool, trace: bool) {
                 ui.get_show_queue() as u8,
                 ui.get_current().id,
                 ui.get_offset(),
-                begin.elapsed().as_micros()
+                frame_begin.elapsed().as_micros()
             );
         }
         if trace && next_check < 3 && at > [1850, 2650, 8780][next_check] {
@@ -336,8 +566,12 @@ pub fn run(review: bool, record: bool, trace: bool) {
         if due < Instant::now() {
             due = Instant::now();
         }
-        if !trace && fade.is_none() && !ui.window().has_active_animations() {
-            match rx.recv_timeout(Duration::from_millis(32)) {
+        if !trace && motion.is_none() && !ui.window().has_active_animations() {
+            match rx.recv_timeout(if changed {
+                due.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_millis(32)
+            }) {
                 Ok(s) => incoming = Some(s),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 _ => (),
@@ -349,5 +583,42 @@ pub fn run(review: bool, record: bool, trace: bool) {
         out.write_all(film.log.as_bytes()).unwrap();
         out.write_all(b"DATA\n").unwrap();
         out.write_all(&film.bytes).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sheet_is_opaque_and_reversible() {
+        let old = vec![32; WIDTH * 3];
+        let new = vec![193; WIDTH * 3];
+        let mut out = vec![0; old.len()];
+        let washes = [vec![], vec![]];
+        for i in 0..=20 {
+            let t = i as f32 / 20.;
+            compose(&mut out, &old, &new, Motion::Sheet(true), t, &washes);
+            assert!(out.iter().all(|&x| x == 32 || x == 193));
+            let expected = out.clone();
+            compose(&mut out, &new, &old, Motion::Sheet(false), 1. - t, &washes);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn cover_directions_have_no_blended_pixels() {
+        let old = vec![11; HEIGHT * WIDTH * 3];
+        let new = vec![201; old.len()];
+        let mut out = vec![0; old.len()];
+        let washes = [vec![], vec![]];
+        for back in [false, true] {
+            compose(&mut out, &old, &new, Motion::Cover(back), 0.5, &washes);
+            let pixel = |x| out[((HEIGHT - 1 - x) * WIDTH + 200) * 3];
+            assert_eq!(pixel(125), if back { 201 } else { 11 });
+            assert_eq!(pixel(482), if back { 11 } else { 201 });
+            assert_eq!(pixel(840), 201);
+            compose(&mut out, &old, &new, Motion::Cover(back), 1., &washes);
+            assert_eq!(out, new);
+        }
     }
 }

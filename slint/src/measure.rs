@@ -317,3 +317,5 @@ pub fn run(out: Option<String>, rotate: bool) {
 
 #[cfg(unix)]
 pub mod display;
+#[cfg(unix)]
+mod texture;
