@@ -2,6 +2,8 @@
 
 面向触屏的第三方 Tauri 2 应用模块，负责资料库、队列、歌词、播放控制和 MusicKit 交互。页面通过宿主提供的 `call`、`on`、`go`、`edit` 和 `toast` 接口协作。入口为 [mount](twilight/web/music/index.js)，卸载时调用它返回的清理函数。WebView 不直接操作设备。
 
+另有独立的 [Slint 原生前端](slint/README.md)，支持 Mac 音乐 App 控制、XML 浏览和 ARM64 离屏测试。两种前端可以分别构建。
+
 ## 独立测试
 
 在当前仓库用 Node.js 22 或更新版本运行。无需安装前端依赖、连接音响或登录账号。

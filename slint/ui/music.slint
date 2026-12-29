@@ -1,0 +1,350 @@
+import { ListView } from "std-widgets.slint";
+
+export struct Song {
+    id: int, title: string, artist: string, album: string,
+    duration: string, cover: image, seconds: float,
+}
+export struct Verse { start: float, line: string }
+
+component Label inherits Text {
+    color: white;
+    font-size: 18px;
+    overflow: elide;
+    vertical-alignment: center;
+}
+component Glyph inherits Image {
+    in property <color> tint: white;
+    colorize: tint;
+    image-fit: contain;
+}
+component Key inherits Rectangle {
+    in property <image> icon;
+    in property <length> size: 26px;
+    in property <color> ink: white;
+    in property <bool> active;
+    in property <bool> usable: true;
+    callback hit();
+    width: 56px; height: 56px; border-radius: self.height/2;
+    background: pad.pressed ? #ffffff40 : active ? #ffffff25 : pad.has-hover ? #ffffff17 : transparent;
+    opacity: usable ? 1 : 0.36;
+    Glyph {
+        width: pad.pressed ? root.size * 0.84 : root.size; height: self.width;
+        source: root.icon; tint: root.ink;
+        animate width { duration: 95ms; }
+    }
+    pad := TouchArea { enabled: root.usable; mouse-cursor: pointer; clicked => { root.hit(); } }
+}
+component RailButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> active;
+    callback hit();
+    border-radius: 15px;
+    background: pad.pressed ? #ffffff30 : active ? #ffffff1b : pad.has-hover ? #ffffff0b : transparent;
+    Glyph { source: root.icon; tint: #ff506f; width: 25px; height: 25px; x: 18px; }
+    Label { text: root.label; x: 62px; font-size: 20px; font-weight: root.active ? 700 : 500; }
+    pad := TouchArea { mouse-cursor: pointer; clicked => { root.hit(); } }
+}
+component Slider inherits Rectangle {
+    in property <float> fraction;
+    in property <bool> usable;
+    out property <float> position: pad.pressed ? clamp(pad.mouse-x/root.width,0,1) : fraction;
+    callback commit(float);
+    height: 38px;
+    Rectangle {
+        width: parent.width; height: pad.pressed ? 10px : 6px; border-radius: 5px;
+        background: #ffffff38;
+        Rectangle { x: 0; width: parent.width * root.position; border-radius: 5px; background: #ffffffe8; }
+    }
+    pad := TouchArea {
+        enabled: root.usable; mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.commit(clamp(self.mouse-x/root.width, 0, 1));
+            }
+        }
+    }
+}
+component TrackRow inherits Rectangle {
+    in property <Song> song;
+    in property <bool> active;
+    in property <bool> wide;
+    in property <bool> playing;
+    callback choose();
+    height: 80px;
+    border-radius: 14px;
+    background: pad.pressed ? #ffffff20 : active ? #ffffff10 : pad.has-hover ? #ffffff09 : transparent;
+    Rectangle {
+        x: 12px; width: 58px; height: 58px; border-radius: 9px; clip: true;
+        Image { width: 100%; height: 100%; source: root.song.cover; image-fit: cover; }
+        if root.active: Rectangle {
+            background: #16071975;
+            Glyph { width: 27px; height: 27px; source: root.playing ? @image-url("icons/wave.svg") : @image-url("icons/start.svg"); }
+        }
+    }
+    Label { x: 88px; y: 12px; height: 31px; width: root.wide ? parent.width * 0.46 - 50px : parent.width - 172px;
+        text: root.song.title; font-weight: 630; font-size: 20px; color: root.active ? #ff6582 : white; }
+    Label { x: 88px; y: 42px; height: 26px; width: root.wide ? parent.width * 0.46 - 50px : parent.width - 172px;
+        text: root.song.artist; font-size: 16px; color: #ffffff9e; }
+    if root.wide: Label { x: parent.width * 0.54; width: parent.width * 0.34; text: root.song.album; color: #ffffffa8; font-size: 17px; }
+    Label { x: parent.width - 82px; width: 62px; horizontal-alignment: right; color: #ffffffa2; font-size: 17px; text: root.song.duration; }
+    Rectangle { x: 88px; y: parent.height - 1px; width: parent.width - 106px; height: 1px; background: #ffffff11; }
+    pad := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+export component Player inherits Window {
+    title: "暮光 · Apple Music  /  Slint";
+    preferred-width: 1280px; preferred-height: 800px;
+    min-width: 940px; min-height: 650px;
+    background: #111114;
+    in property <[Song]> songs;
+    in property <[Song]> queue;
+    in property <[Verse]> lyrics;
+    in property <Song> current;
+    in property <image> art;
+    in property <image> wash;
+    in property <bool> playing;
+    in property <bool> playable;
+    in property <bool> shuffle;
+    in property <int> repeat-mode;
+    in property <bool> direct-paint;
+    in property <string> order-label: "资料库顺序";
+    in property <bool> loaded;
+    in property <bool> busy;
+    in property <string> source-label;
+    in property <string> notice;
+    in property <int> current-line: -1;
+    in property <float> elapsed;
+    in property <float> volume;
+    in property <string> time-label;
+    in property <string> remaining;
+    in-out property <int> tab: 0;
+    in-out property <bool> expanded;
+    in-out property <bool> show-queue;
+    in-out property <string> query;
+    in-out property <length> offset <=> list.content-y;
+    callback choose(int);
+    callback command(string,float);
+    callback filter();
+    callback source(string);
+    private property <length> sidebar: clamp(216px, self.width * 0.212,302px);
+    private property <length> left: sidebar + 42px;
+    private property <length> right-width: self.width - left - 34px;
+    private property <length> dock-y: self.height - 112px;
+    private property <length> jacket: min(self.height * 0.52, self.width * 0.37);
+    private property <length> edge: (self.width * 0.475 - jacket)/2;
+    private property <length> top: (self.height - jacket - 275px)/2;
+    private property <float> movement: expanded ? 1 : 0;
+    animate movement { duration: 360ms; easing: cubic-bezier(0.22,0.8,0.2,1); }
+    private property <float> progress: current.seconds > 0 ? clamp(elapsed/current.seconds, 0, 1) : 0;
+    private property <[string]> titles: ["歌曲","按专辑排序","按艺人排序",root.order-label];
+    function select-page(index: int) {
+        root.tab = index; root.query = ""; root.offset = 0px; root.filter();
+    }
+    function open(show: bool) { root.show-queue = show; root.expanded = true; }
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.expanded = false; return accept; }
+            if event.text == " " && root.playable { root.command("toggle",0); return accept; }
+            return reject;
+        }
+    }
+    library := Rectangle {
+        visible: root.direct-paint ? !root.expanded : root.movement < 1;
+        Rectangle {
+            x: 14px; y: 14px; height: parent.height - 28px; width: root.sidebar;
+            background: @linear-gradient(160deg, #292930, #201f25 65%, #232126);
+            border-radius: 28px; border-width: 1px; border-color: #ffffff0b;
+            Rectangle {
+                width: 42px; height: 42px; x: 23px; y: 29px; border-radius: 11px;
+                background: @linear-gradient(150deg, #ff8088, #f8114f);
+                Glyph { width: 27px; height: 27px; source: @image-url("icons/note.svg"); }
+            }
+            Label { x: 76px; y: 25px; height: 50px; text: "Apple Music"; font-size: 21px; font-weight: 750; }
+            Label { x: 30px; y: 105px; height: 34px; text: "资料库"; font-size: 15px; color: #ffffff80; font-weight: 600; }
+            for title[i] in root.titles: RailButton {
+                x: 13px; y: 147px + 65px*i; height: 57px; width: parent.width - 26px;
+                active: root.tab == i; label: title;
+                icon: i == 0 ? @image-url("icons/songs.svg") : i == 1 ? @image-url("icons/albums.svg") : i == 2 ? @image-url("icons/artists.svg") : @image-url("icons/queue.svg");
+                hit => { root.select-page(i); }
+            }
+            Rectangle { x: 24px; y: parent.height - 157px; height: 1px; width: parent.width - 48px; background: #ffffff1c; }
+            RailButton {
+                x: 13px; y: parent.height - 143px; height: 56px; width: parent.width - 26px;
+                label: "导入资料库"; icon: @image-url("icons/open.svg"); hit => { root.source("xml"); }
+            }
+            Rectangle {
+                x: 17px; y: parent.height - 78px; height: 60px; width: parent.width - 34px;
+                Rectangle { x: 6px; width: 39px; height: 39px; border-radius: 20px; background: #ffffff17;
+                    Glyph { width: 21px; height: 21px; source: @image-url("icons/user.svg"); } }
+                Label { x: 57px; width: parent.width - 61px; color: #ffffffca; text: root.source-label; font-size: 16px; }
+                TouchArea { mouse-cursor: pointer; clicked => { root.source("music"); } }
+            }
+        }
+        Label { x: root.left + 10px; y: 24px; height: 54px; font-size: 36px; font-weight: 750; text: root.titles[root.tab]; }
+        Label { x: root.left + 12px; y: 81px; height: 26px; font-size: 16px; color: #ffffff88;
+            text: root.loaded ? root.songs.length + " 首歌曲" : "Apple Music"; }
+        Rectangle {
+            x: parent.width - self.width - 36px; y: 38px; height: 49px; width: min(root.right-width * 0.45, 328px);
+            background: #ffffff0f; border-radius: 26px; border-width: 1px; border-color: input.has-focus ? #ff5075 : #ffffff0b;
+            Glyph { source: @image-url("icons/search.svg"); x: 18px; height: 22px; width: 22px; tint: #ffffff8a; }
+            if root.query == "": Label { x: 53px; text: "搜索歌曲、艺人或专辑"; color: #ffffff72; font-size: 16px; }
+            input := TextInput { x: 53px; width: parent.width - 74px; color: white; font-size: 17px;
+                vertical-alignment: center; single-line: true; text <=> root.query;
+                edited => { root.offset = 0px; root.filter(); }
+                accepted => { keys.focus(); }
+            }
+        }
+        list := ListView {
+            x: root.left; y: 126px; width: root.right-width; height: root.dock-y - self.y - 16px;
+            mouse-drag-pan-enabled: true; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+            for row in root.songs: TrackRow {
+                width: list.width; song: row; wide: true;
+                active: row.id == root.current.id; playing: root.playing;
+                choose => { keys.focus(); root.choose(row.id); }
+            }
+        }
+        if !root.loaded: Rectangle {
+            x: root.left; y: 121px; width: root.right-width; height: root.dock-y - 150px;
+            border-radius: 28px; clip: true;
+            Image { width: 100%; height: 100%; source: root.wash; image-fit: cover; }
+            Rectangle { background: @linear-gradient(90deg,#100e23dd,#170a1b10); }
+            Label { x: parent.width * 0.06; y: parent.height * 0.23; height: 63px; text: "听见你的收藏"; font-size: 35px; font-weight: 750; }
+            Label { x: parent.width * 0.06; y: parent.height * 0.23 + 68px; height: 28px; text: "连接 Mac 音乐，或打开导出的 XML"; color: #ffffffbe; font-size: 16px; }
+            Rectangle { x: parent.width * 0.06; y: parent.height * 0.23 + 130px; width: 178px; height: 52px; border-radius: 27px; background: #ff426b;
+                Label { text: root.busy ? "正在连接…" : "连接 Mac 音乐"; horizontal-alignment: center; font-weight: 650; }
+                TouchArea { mouse-cursor: pointer; clicked => { root.source("music"); } }
+            }
+            Rectangle { x: parent.width * 0.06; y: parent.height * 0.23 + 206px; width: 164px; height: 42px;
+                Label { text: "查看无声预览  ›"; font-size: 16px; color: #ffcedb; }
+                TouchArea { mouse-cursor: pointer; clicked => { root.source("review"); } }
+            }
+            Rectangle { x: parent.width - self.width - parent.width * 0.05; width: min(parent.width * 0.335, parent.height * 0.66);
+                border-radius: 18px; clip: true; height: self.width;
+                Image { width: 100%; height: 100%; source: root.art; image-fit: cover; }
+            }
+        }
+        if root.loaded && root.songs.length == 0: Label { text: "没有匹配的歌曲"; horizontal-alignment: center; color: #ffffff80; x: root.left; width: root.right-width; }
+        Rectangle {
+            x: root.left; y: root.dock-y; height: 94px; width: root.right-width; border-radius: 28px;
+            background: @linear-gradient(124deg, #37353e, #2b2a31);
+            border-color: #ffffff12; border-width: 1px;
+            Label { x: root.loaded ? 105px : 34px; y: 17px; height: 32px; font-size: 20px; font-weight: 650; width: parent.width - 430px;
+                text: root.loaded ? root.current.title : "尚未播放"; }
+            Label { x: root.loaded ? 105px : 34px; y: 48px; height: 27px; width: parent.width - 430px; font-size: 16px; color: #ffffffa0;
+                text: root.loaded ? root.current.artist : "选择资料库开始"; }
+            TouchArea { x: 0; width: parent.width - 320px; enabled: root.loaded; mouse-cursor: pointer;
+                clicked => { root.open(false); } }
+            for icon[i] in [@image-url("icons/rewind.svg"), root.playing ? @image-url("icons/hold.svg") : @image-url("icons/start.svg"), @image-url("icons/forward.svg"), @image-url("icons/lyrics.svg"), @image-url("icons/queue.svg")]: Key {
+                x: parent.width - 320px + i*60px; icon: icon; size: i == 1 ? 32px : i >= 3 ? 22px : 25px;
+                usable: i >= 3 ? root.loaded : root.playable;
+                hit => { if i >= 3 { root.open(i == 4); } else { root.command(i == 0 ? "previous" : i == 1 ? "toggle" : "next",0); } }
+            }
+            Rectangle { x: 34px; y: parent.height - 3px; width: (parent.width - 68px) * root.progress; height: 3px; background: #ff5171; }
+        }
+    }
+    if (root.direct-paint ? root.expanded : root.movement > 0): Rectangle {
+        opacity: root.direct-paint ? 1 : min(1, root.movement * 1.5);
+        background: #1a1522;
+        Image { width: 100%; height: 100%; source: root.wash; image-fit: fill; }
+        TouchArea { clicked => { keys.focus(); } }
+        Rectangle {
+            opacity: root.direct-paint ? 1 : max(0, (root.movement - 0.45)/0.55);
+            x: root.edge; y: root.top + root.jacket + 19px + (root.direct-paint ? 0px : (1 - root.movement) * 32px);
+            width: root.jacket; height: 255px;
+            Label { y: 0; height: 37px; width: parent.width; font-weight: 750; font-size: 27px; text: root.current.title; }
+            Label { y: 38px; height: 31px; width: parent.width; font-size: 19px; text: root.current.artist + (root.current.album == "" ? "" : "  ·  " + root.current.album); color: #ffffffbe; }
+            Slider { y: 72px; width: 100%; fraction: root.progress; usable: root.playable; commit(v) => {root.command("seek",v);} }
+            Label { x: 0; y: 107px; height: 20px; text: root.time-label; color: #ffffffad; font-size: 14px; }
+            Label { y: 107px; height: 20px; width: 100%; horizontal-alignment: right;
+                text: root.remaining; color: #ffffffad; font-size: 14px; }
+            Key {
+                x: -8px; y: 139px; width: 50px; height: 54px;
+                icon: @image-url("icons/shuffle.svg"); size: 24px; active: root.shuffle; usable: root.playable;
+                ink: root.shuffle ? white : #ffffff98;
+                hit => { root.command("shuffle",0); }
+            }
+            Key {
+                x: parent.width - 42px; y: 139px; width: 50px; height: 54px;
+                icon: root.repeat-mode == 2 ? @image-url("icons/one.svg") : @image-url("icons/repeat.svg"); size: 24px;
+                ink: root.repeat-mode > 0 ? white : #ffffff98; active: root.repeat-mode > 0; usable: root.playable;
+                hit => { root.command("repeat",0); }
+            }
+            for ic[k] in [@image-url("icons/rewind.svg"), root.playing ? @image-url("icons/hold.svg") : @image-url("icons/start.svg"), @image-url("icons/forward.svg")]: Key {
+                x: parent.width * (0.22 + 0.28*k) - 34px; y: 132px; width: 68px; height: 68px;
+                icon: ic; size: k == 1 ? 46px : 35px; usable: root.playable;
+                hit => { root.command(k == 0 ? "previous" : k == 1 ? "toggle" : "next",0); }
+            }
+            Glyph { x: 0; y: 220px; width: 19px; height: 19px; source: @image-url("icons/soft.svg"); tint:#ffffffb8; }
+            Slider { x: 30px; y: 210px; width: parent.width - 67px; fraction: root.volume; usable: root.playable; commit(v) => {root.command("volume",v);} }
+            Glyph { x: parent.width - 24px; y: 217px; width: 24px; height: 24px; source: @image-url("icons/loud.svg"); tint:#ffffffb8; }
+        }
+        Rectangle {
+            x: parent.width * 0.5; width: 45%; y: 42px; height: parent.height - 84px;
+            opacity: root.direct-paint ? 1 : max(0, (root.movement - 0.34)/0.66);
+            Label { x: 14px; y: 0; height: 54px; text: root.show-queue ? root.order-label : "歌词";
+                font-size: 20px; font-weight: 650; color: #ffffffcb; }
+            Key { x: parent.width - 172px; y: 0; icon: @image-url("icons/lyrics.svg"); size: 23px; active: !root.show-queue;
+                hit => {root.show-queue = false;} }
+            Key { x: parent.width - 112px; y: 0; icon: @image-url("icons/queue.svg"); size: 25px; active: root.show-queue;
+                hit => {root.show-queue = true;} }
+            Key { x: parent.width - 52px; y: 0; icon: @image-url("icons/down.svg"); hit => {root.expanded = false;} }
+            if root.show-queue: ListView {
+                y: 86px; width: parent.width; height: parent.height - 90px;
+                mouse-drag-pan-enabled: true; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+                for song in root.queue: TrackRow {
+                    width: root.width * 0.45; song: song; playing: root.playing; active: song.id == root.current.id;
+                    choose => { root.choose(song.id); }
+                }
+            }
+            if !root.show-queue && root.lyrics.length == 0: Label { text: root.playable ? "暂无同步歌词" : "资料库仅供浏览"; color: #ffffffaa; x: 14px; font-size: 26px; }
+            if !root.show-queue && root.lyrics.length > 0: Flickable {
+                x: 0; y: 80px; width: parent.width; height: parent.height - 80px;
+                content-width: self.width; content-height: root.lyrics.length * row-height + self.height;
+                private property <length> row-height: self.height/7;
+                content-y: -max(0,root.current-line) * row-height;
+                animate content-y { duration: 405ms; easing: ease-out; }
+                for verse[j] in root.lyrics: Rectangle {
+                    x: 0; y: (j + 3) * row-height;
+                    width: root.width * 0.45; height: row-height;
+                    private property <int> distance: abs(j - root.current-line);
+                    opacity: distance == 0 || pad.pressed ? 1 : distance == 1 ? 0.63 : distance == 2 ? 0.39 : 0.19;
+                    animate opacity { duration: 230ms; }
+                    Label { x: 12px; width: parent.width - 18px; height: parent.height;
+                        text: verse.line; font-size: min(36px,root.width * 0.028); font-weight: 760;
+                        wrap: word-wrap; }
+                    pad := TouchArea { enabled: root.playable; mouse-cursor: pointer;
+                        clicked => {root.command("seek",verse.start / max(root.current.seconds,1));} }
+                }
+            }
+        }
+    }
+    if root.loaded: Rectangle {
+        x: (root.left + 16px)*(1 - root.movement) + root.edge*root.movement;
+        y: (root.dock-y + 15px)*(1 - root.movement) + root.top*root.movement;
+        width: 64px + (root.jacket - 64px) * root.movement; height: self.width;
+        border-radius: 11px + root.movement*9px; clip: true;
+        Image { width: 100%; height: 100%; source: root.art; image-fit: cover; }
+        TouchArea { mouse-cursor: pointer;
+            private property <length> origin;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down { self.origin = self.mouse-y; }
+                if e.kind == PointerEventKind.up {
+                    if self.mouse-y - self.origin > 48px { root.expanded = false; }
+                    else if self.mouse-y - self.origin < -48px { root.expanded = true; }
+                    else { root.expanded = !root.expanded; }
+                    keys.focus();
+                }
+            }
+        }
+    }
+    if root.expanded && root.source-label == "无声预览": Label {
+        text: "无声预览"; color: #ffffff85; font-size: 14px; x: 24px; y: 10px; height: 26px;
+    }
+    if root.notice != "": Rectangle {
+        y: parent.height - 76px; width: min(parent.width - 60px, 570px); height: 52px;
+        background: #14141ef5; border-radius: 26px;
+        Label { text: root.notice; width: parent.width - 26px; horizontal-alignment: center; font-size: 16px; }
+    }
+}

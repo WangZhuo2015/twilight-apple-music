@@ -1,0 +1,35 @@
+[package]
+name = "twilight-music"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "unstable-fontique-012", "renderer-software", "software-renderer-path"] }
+serde_json = "1"
+png = "0.18"
+plist = "1.11"
+
+[features]
+default = ["desktop"]
+desktop = ["slint/backend-winit", "slint/renderer-femtovg"]
+
+[profile.release]
+strip = true
+opt-level = 3
+codegen-units = 8
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package."i-slint-renderer-software"]
+opt-level = 3
+
+[profile.dev.package."i-slint-core"]
+opt-level = 2
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["image-decoders", "svg"] }
