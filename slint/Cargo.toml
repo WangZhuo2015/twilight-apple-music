@@ -33,3 +33,8 @@ opt-level = 2
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 i-slint-core = { version = "=1.19.1", default-features = false, features = ["image-decoders", "svg"] }
+
+[target.'cfg(unix)'.dependencies]
+memmap2 = "0.9"
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

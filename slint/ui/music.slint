@@ -48,6 +48,7 @@ component RailButton inherits Rectangle {
 component Slider inherits Rectangle {
     in property <float> fraction;
     in property <bool> usable;
+    out property <bool> scrubbing: pad.pressed;
     out property <float> position: pad.pressed ? clamp(pad.mouse-x/root.width,0,1) : fraction;
     callback commit(float);
     height: 38px;
@@ -87,7 +88,7 @@ component TrackRow inherits Rectangle {
     Label { x: 88px; y: 42px; height: 26px; width: root.wide ? parent.width * 0.46 - 50px : parent.width - 172px;
         text: root.song.artist; font-size: 16px; color: #ffffff9e; }
     if root.wide: Label { x: parent.width * 0.54; width: parent.width * 0.34; text: root.song.album; color: #ffffffa8; font-size: 17px; }
-    Label { x: parent.width - 82px; width: 62px; horizontal-alignment: right; color: #ffffffa2; font-size: 17px; text: root.song.duration; }
+    Label { visible: !root.wide || (root.song.album != "专辑" && root.song.album != "歌单"); x: parent.width - 82px; width: 62px; horizontal-alignment: right; color: #ffffffa2; font-size: 17px; text: root.song.duration; }
     Rectangle { x: 88px; y: parent.height - 1px; width: parent.width - 106px; height: 1px; background: #ffffff11; }
     pad := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
 }
@@ -108,12 +109,69 @@ export component Player inherits Window {
     in property <bool> shuffle;
     in property <int> repeat-mode;
     in property <bool> direct-paint;
+    in property <bool> device;
+    in property <bool> gallery;
+    in property <bool> artist-grid;
+    in-out property <int> group-id: -1;
+    in property <string> group-title;
+    in-out property <length> grid-position <=> grid.content-y;
+    callback enter-group(int);
+    in property <bool> has-back;
+    in property <bool> has-more;
+    in property <bool> working;
+    in property <bool> live-track;
+    in property <bool> can-seek: true;
+    in property <bool> can-next: true;
+    in property <bool> can-previous: true;
+    in property <int> queue-offset;
+    in property <int> queue-more;
+    in property <int> queue-selected: -1;
+    in property <string> heading;
+    in property <string> summary;
+    in property <[string]> choices;
+    in-out property <string> spelling;
+    in-out property <int> scope: 0;
+    in-out property <bool> typing;
+    in-out property <bool> pinyin: true;
+    in-out property <int> candidates: 0;
+    in-out property <bool> closing;
+    callback remote(string,int,string);
+    pure callback pop-char(string) -> string;
+    private property <bool> dock-ready: device ? live-track : loaded;
+    private property <[string]> sections: ["歌曲","专辑","艺人","歌单","最近添加","最近播放","排行榜"];
+    private property <[string]> scopes: ["资料库","歌曲","专辑","歌单"];
+    function submit-search(){
+        root.typing = false;
+        root.remote("search", root.scope, root.query + root.spelling);
+        root.query += root.spelling;
+        root.spelling = "";
+    }
+    function input-key(c: string){
+        if c == "删除" {
+            if root.spelling != "" { root.spelling = root.pop-char(root.spelling); }
+            else { root.query = root.pop-char(root.query); }
+        } else if c == "清空" { root.query = ""; root.spelling = ""; }
+        else if c == "空格" { root.query += root.spelling + " "; root.spelling = ""; }
+        else if c == "中 / 英" { root.pinyin = !root.pinyin; root.query += root.spelling; root.spelling = ""; }
+        else if root.pinyin && !c.is-float() && root.spelling.character-count < 28 { root.spelling += c; }
+        else { root.query += root.spelling + c; root.spelling = ""; }
+        root.candidates = 0;
+        root.remote("ime",0,root.spelling);
+    }
     in property <string> order-label: "资料库顺序";
     in property <bool> loaded;
     in property <bool> busy;
     in property <string> source-label;
     in property <string> notice;
     in property <int> current-line: -1;
+    in-out property <bool> reading;
+    in-out property <length> reading-y;
+    Timer { interval: 4800ms; running: root.reading && root.current-line >= 0; triggered => { root.reading = false; } }
+    in-out property <string> full-verse;
+    in property <bool> access-preview;
+    changed expanded => {self.reading = false;}
+    changed show-queue => {self.reading = false;}
+    changed lyrics => {self.reading = false;}
     in property <float> elapsed;
     in property <float> volume;
     in property <string> time-label;
@@ -135,17 +193,33 @@ export component Player inherits Window {
     private property <length> edge: (self.width * 0.475 - jacket)/2;
     private property <length> top: (self.height - jacket - 275px)/2;
     private property <float> movement: expanded ? 1 : 0;
+    private property <length> drag-y: 0px;
+    private property <length> drag-x: 0px;
+    private property <length> follow-y: clamp(drag-y * 0.55, -140px, 215px);
+    private property <length> follow-x: clamp(drag-x * 0.38, -92px, 92px);
+    animate follow-y {duration: 75ms; easing:ease-out;}
+    animate follow-x {duration: 75ms; easing:ease-out;}
     animate movement { duration: 360ms; easing: cubic-bezier(0.22,0.8,0.2,1); }
+    private property <bool> in-motion: self.movement > 0 && self.movement < 1;
+    pure function display-time(seconds: float) -> string {
+        return floor(seconds/60) + ":" + (mod(floor(seconds),60) < 10 ? "0" : "") + mod(floor(seconds),60);
+    }
     private property <float> progress: current.seconds > 0 ? clamp(elapsed/current.seconds, 0, 1) : 0;
-    private property <[string]> titles: ["歌曲","按专辑排序","按艺人排序",root.order-label];
+    private property <[string]> titles: ["歌曲","专辑","艺人",root.order-label];
     function select-page(index: int) {
-        root.tab = index; root.query = ""; root.offset = 0px; root.filter();
+        root.tab = index; root.group-id = -1; root.grid-position = 0px; root.query = ""; root.offset = 0px; if root.device { root.remote("tab",index,""); } else { root.filter(); }
     }
     function open(show: bool) { root.show-queue = show; root.expanded = true; }
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(event) => {
-            if event.text == Key.Escape { root.expanded = false; return accept; }
+            if event.text == Key.Escape {
+                if root.full-verse != "" {root.full-verse = "";} else if root.expanded {root.expanded = false;}
+                else if root.group-id >= 0 {root.enter-group(-1);}
+                return accept;
+            }
+            if root.expanded && root.playable && event.text == Key.RightArrow {root.command("next",0);return accept;}
+            if root.expanded && root.playable && event.text == Key.LeftArrow {root.command("previous",0);return accept;}
             if event.text == " " && root.playable { root.command("toggle",0); return accept; }
             return reject;
         }
@@ -163,28 +237,32 @@ export component Player inherits Window {
             }
             Label { x: 76px; y: 25px; height: 50px; text: "Apple Music"; font-size: 21px; font-weight: 750; }
             Label { x: 30px; y: 105px; height: 34px; text: "资料库"; font-size: 15px; color: #ffffff80; font-weight: 600; }
-            for title[i] in root.titles: RailButton {
-                x: 13px; y: 147px + 65px*i; height: 57px; width: parent.width - 26px;
+            for title[i] in (root.device ? root.sections : root.titles): RailButton {
+                x: 13px; y: 147px + (root.device ? 56px : 65px)*i; height: root.device ? 51px : 57px; width: parent.width - 26px;
                 active: root.tab == i; label: title;
-                icon: i == 0 ? @image-url("icons/songs.svg") : i == 1 ? @image-url("icons/albums.svg") : i == 2 ? @image-url("icons/artists.svg") : @image-url("icons/queue.svg");
+                icon: i == 0 ? @image-url("icons/songs.svg") : i == 1 ? @image-url("icons/albums.svg") : i == 2 ? @image-url("icons/artists.svg") : i == 3 && root.device ? @image-url("icons/playlists.svg") : i == 4 ? @image-url("icons/recent.svg") : i == 6 ? @image-url("icons/charts.svg") : @image-url("icons/queue.svg");
                 hit => { root.select-page(i); }
+            }
+            if root.direct-paint: RailButton {
+                x: 13px; y: parent.height - 216px; height: 54px; width: parent.width - 26px;
+                label: "返回桌面"; icon: @image-url("icons/down.svg"); hit => { root.closing = true; }
             }
             Rectangle { x: 24px; y: parent.height - 157px; height: 1px; width: parent.width - 48px; background: #ffffff1c; }
             RailButton {
                 x: 13px; y: parent.height - 143px; height: 56px; width: parent.width - 26px;
-                label: "导入资料库"; icon: @image-url("icons/open.svg"); hit => { root.source("xml"); }
+                label: root.device ? "刷新" : root.direct-paint ? "重新预览" : "导入资料库"; icon: @image-url("icons/open.svg"); hit => { if root.device {root.remote("refresh",0,"");} else {root.source(root.direct-paint ? "review" : "xml");} }
             }
             Rectangle {
                 x: 17px; y: parent.height - 78px; height: 60px; width: parent.width - 34px;
                 Rectangle { x: 6px; width: 39px; height: 39px; border-radius: 20px; background: #ffffff17;
                     Glyph { width: 21px; height: 21px; source: @image-url("icons/user.svg"); } }
                 Label { x: 57px; width: parent.width - 61px; color: #ffffffca; text: root.source-label; font-size: 16px; }
-                TouchArea { mouse-cursor: pointer; clicked => { root.source("music"); } }
+                TouchArea { mouse-cursor: pointer; clicked => { if root.device {root.remote("account",0,"");} else if !root.direct-paint {root.source("music");} } }
             }
         }
-        Label { x: root.left + 10px; y: 24px; height: 54px; font-size: 36px; font-weight: 750; text: root.titles[root.tab]; }
+        Label { x: root.left + 10px; y: 24px; height: 54px; font-size: 36px; font-weight: 750; width: 325px; text: root.device ? root.heading : root.group-id >= 0 ? root.group-title : root.titles[root.tab]; }
         Label { x: root.left + 12px; y: 81px; height: 26px; font-size: 16px; color: #ffffff88;
-            text: root.loaded ? root.songs.length + " 首歌曲" : "Apple Music"; }
+            text: root.device ? (root.busy ? "正在载入…" : root.working ? "正在准备播放…" : root.summary) : root.loaded ? root.songs.length + (root.gallery ? (root.artist-grid ? " 位艺人" : " 张专辑") : " 首歌曲") : "Apple Music"; }
         Rectangle {
             x: parent.width - self.width - 36px; y: 38px; height: 49px; width: min(root.right-width * 0.45, 328px);
             background: #ffffff0f; border-radius: 26px; border-width: 1px; border-color: input.has-focus ? #ff5075 : #ffffff0b;
@@ -196,13 +274,66 @@ export component Player inherits Window {
                 accepted => { keys.focus(); }
             }
         }
-        list := ListView {
+        if root.device: Rectangle {
+            x: root.left + 310px; y: 38px; width: 250px; height: 50px;
+            for name[i] in ["返回","更多","取消"]: Rectangle {
+                visible: i == 0 ? root.has-back : i == 1 ? root.has-more : root.busy;
+                x: i*80px; width: 74px; height: 50px; border-radius: 22px; background: #ffffff14;
+                Label { text: name; horizontal-alignment: center; }
+                TouchArea { clicked => { root.remote(i == 0 ? "back" : i == 1 ? "more" : "cancel",0,""); } }
+            }
+        }
+        if root.device: TouchArea {
+            x: parent.width - 364px; y: 38px; width: 328px; height: 49px;
+            clicked => { root.typing = true; }
+        }
+        if !root.device && root.group-id >= 0: Key {
+            x: root.left + min(root.right-width * 0.43,330px); y: 42px; icon:@image-url("icons/down.svg"); active:true;
+            hit=>{root.enter-group(-1);}
+        }
+        grid := ListView {
+            visible: root.loaded && root.gallery;
             x: root.left; y: 126px; width: root.right-width; height: root.dock-y - self.y - 16px;
             mouse-drag-pan-enabled: true; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
-            for row in root.songs: TrackRow {
+            private property <int> columns: self.width > 760px ? 4 : 3;
+            private property <length> cell: self.width / self.columns;
+            for n in (root.gallery ? ceil(root.songs.length / grid.columns) : 0): Rectangle {
+                width: grid.width; height: grid.cell + 60px;
+                for j in grid.columns: Rectangle {
+                    private property <int> index: n*grid.columns + j;
+                    private property <Song> item: root.songs[index];
+                    visible: index < root.songs.length;
+                    x: j*grid.cell + 10px; width: grid.cell - 20px; height: grid.cell + 48px;
+                    Rectangle {
+                        x: card-input.pressed ? 4px : 0px; y: self.x; width: parent.width - self.x*2; height:self.width;
+                        border-radius: root.artist-grid ? self.height/2 : 15px; clip: true;
+                        Image { width: 100%; height: 100%; source: item.cover; image-fit:cover; }
+                        Rectangle { background: card-input.pressed ? #00000033 : card-input.has-hover ? #ffffff0e : transparent; }
+                    }
+                    Label { y:parent.width+8px; font-size:19px; height:28px; font-weight:650; width:100%; text:item.title;
+                        horizontal-alignment:root.artist-grid ? center : TextHorizontalAlignment.left; }
+                    Label { y:parent.width+37px; font-size:15px; height:21px; color:#ffffffa6; width:100%; text:item.artist;
+                        horizontal-alignment:root.artist-grid ? center : TextHorizontalAlignment.left; }
+                    card-input:=TouchArea { mouse-cursor:pointer; clicked=>{if root.device {root.choose(item.id);} else {root.enter-group(item.id);}} }
+                    if root.device && (item.album == "专辑" || item.album == "歌单"): Key {
+                        x: parent.width - 58px; y: parent.width - 58px; icon: @image-url("icons/start.svg"); size: 20px;
+                        background:#17151cc0; width:48px; height:48px; hit=>{ root.remote("all",item.id,""); }
+                    }
+                }
+            }
+        }
+        list := ListView {
+            visible: !root.gallery;
+            x: root.left; y: 126px; width: root.right-width; height: root.dock-y - self.y - 16px;
+            mouse-drag-pan-enabled: true; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+            for row in (root.gallery ? [] : root.songs): TrackRow {
                 width: list.width; song: row; wide: true;
                 active: row.id == root.current.id; playing: root.playing;
                 choose => { keys.focus(); root.choose(row.id); }
+                if root.device && (row.album == "专辑" || row.album == "歌单"): Key {
+                    x: parent.width - 70px; icon: @image-url("icons/start.svg"); size: 20px;
+                    hit => { root.remote("all",row.id,""); }
+                }
             }
         }
         if !root.loaded: Rectangle {
@@ -211,14 +342,14 @@ export component Player inherits Window {
             Image { width: 100%; height: 100%; source: root.wash; image-fit: cover; }
             Rectangle { background: @linear-gradient(90deg,#100e23dd,#170a1b10); }
             Label { x: parent.width * 0.06; y: parent.height * 0.23; height: 63px; text: "听见你的收藏"; font-size: 35px; font-weight: 750; }
-            Label { x: parent.width * 0.06; y: parent.height * 0.23 + 68px; height: 28px; text: "连接 Mac 音乐，或打开导出的 XML"; color: #ffffffbe; font-size: 16px; }
+            Label { x: parent.width * 0.06; y: parent.height * 0.23 + 68px; height: 28px; text: root.device ? "浏览你的歌曲、专辑和歌单" : "连接 Mac 音乐，或打开导出的 XML"; color: #ffffffbe; font-size: 16px; }
             Rectangle { x: parent.width * 0.06; y: parent.height * 0.23 + 130px; width: 178px; height: 52px; border-radius: 27px; background: #ff426b;
-                Label { text: root.busy ? "正在连接…" : "连接 Mac 音乐"; horizontal-alignment: center; font-weight: 650; }
+                Label { text: root.busy ? "正在连接…" : root.device ? "打开资料库" : "连接 Mac 音乐"; horizontal-alignment: center; font-weight: 650; }
                 TouchArea { mouse-cursor: pointer; clicked => { root.source("music"); } }
             }
             Rectangle { x: parent.width * 0.06; y: parent.height * 0.23 + 206px; width: 164px; height: 42px;
-                Label { text: "查看无声预览  ›"; font-size: 16px; color: #ffcedb; }
-                TouchArea { mouse-cursor: pointer; clicked => { root.source("review"); } }
+                Label { text: root.device ? "登录与账户  ›" : "查看无声预览  ›"; font-size: 16px; color: #ffcedb; }
+                TouchArea { mouse-cursor: pointer; clicked => { if root.device {root.remote("account",0,"");} else {root.source("review");} } }
             }
             Rectangle { x: parent.width - self.width - parent.width * 0.05; width: min(parent.width * 0.335, parent.height * 0.66);
                 border-radius: 18px; clip: true; height: self.width;
@@ -230,15 +361,25 @@ export component Player inherits Window {
             x: root.left; y: root.dock-y; height: 94px; width: root.right-width; border-radius: 28px;
             background: @linear-gradient(124deg, #37353e, #2b2a31);
             border-color: #ffffff12; border-width: 1px;
-            Label { x: root.loaded ? 105px : 34px; y: 17px; height: 32px; font-size: 20px; font-weight: 650; width: parent.width - 430px;
-                text: root.loaded ? root.current.title : "尚未播放"; }
-            Label { x: root.loaded ? 105px : 34px; y: 48px; height: 27px; width: parent.width - 430px; font-size: 16px; color: #ffffffa0;
-                text: root.loaded ? root.current.artist : "选择资料库开始"; }
-            TouchArea { x: 0; width: parent.width - 320px; enabled: root.loaded; mouse-cursor: pointer;
-                clicked => { root.open(false); } }
+            Label { x: root.dock-ready ? 105px : 34px; y: 17px; height: 32px; font-size: 20px; font-weight: 650; width: parent.width - 430px;
+                text: root.dock-ready ? root.current.title : "尚未播放"; }
+            Label { x: root.dock-ready ? 105px : 34px; y: 48px; height: 27px; width: parent.width - 430px; font-size: 16px; color: #ffffffa0;
+                text: root.dock-ready ? root.current.artist : "选择资料库开始"; }
+            TouchArea { x: 0; width: parent.width - 320px; enabled: root.dock-ready; mouse-cursor: pointer;
+                private property <length> origin-y;
+                moved => {if self.pressed {root.drag-y = min(0px,self.mouse-y - self.origin-y);}}
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down { self.origin-y = self.mouse-y; }
+                    if e.kind == PointerEventKind.up {
+                        if self.mouse-y - self.origin-y < 12px { root.open(false); }
+                        root.drag-y = 0px;
+                    }
+                    if e.kind == PointerEventKind.cancel {root.drag-y = 0px;}
+                }
+            }
             for icon[i] in [@image-url("icons/rewind.svg"), root.playing ? @image-url("icons/hold.svg") : @image-url("icons/start.svg"), @image-url("icons/forward.svg"), @image-url("icons/lyrics.svg"), @image-url("icons/queue.svg")]: Key {
                 x: parent.width - 320px + i*60px; icon: icon; size: i == 1 ? 32px : i >= 3 ? 22px : 25px;
-                usable: i >= 3 ? root.loaded : root.playable;
+                usable: i >= 3 ? root.dock-ready : root.playable && (i==0 ? root.can-previous : i==2 ? root.can-next : true);
                 hit => { if i >= 3 { root.open(i == 4); } else { root.command(i == 0 ? "previous" : i == 1 ? "toggle" : "next",0); } }
             }
             Rectangle { x: 34px; y: parent.height - 3px; width: (parent.width - 68px) * root.progress; height: 3px; background: #ff5171; }
@@ -249,16 +390,30 @@ export component Player inherits Window {
         background: #1a1522;
         Image { width: 100%; height: 100%; source: root.wash; image-fit: fill; }
         TouchArea { clicked => { keys.focus(); } }
+        Rectangle {y:14px; width:56px; height:5px; border-radius:3px; background:#ffffff66;}
+        TouchArea {
+            x: root.width/2 - 142px; y:0px; width: 284px; height: 46px;
+            private property <length> start;
+            pointer-event(e)=>{
+                if e.kind == PointerEventKind.down { self.start = self.mouse-y; }
+                if e.kind == PointerEventKind.up {
+                    if self.mouse-y >= self.start - 5px { root.expanded=false; }
+                    root.drag-y=0px;
+                }
+                if e.kind == PointerEventKind.cancel {root.drag-y=0px;}
+            }
+            moved=>{ if self.pressed {root.drag-y = max(0px,self.mouse-y - self.start);} }
+        }
         Rectangle {
             opacity: root.direct-paint ? 1 : max(0, (root.movement - 0.45)/0.55);
             x: root.edge; y: root.top + root.jacket + 19px + (root.direct-paint ? 0px : (1 - root.movement) * 32px);
             width: root.jacket; height: 255px;
             Label { y: 0; height: 37px; width: parent.width; font-weight: 750; font-size: 27px; text: root.current.title; }
             Label { y: 38px; height: 31px; width: parent.width; font-size: 19px; text: root.current.artist + (root.current.album == "" ? "" : "  ·  " + root.current.album); color: #ffffffbe; }
-            Slider { y: 72px; width: 100%; fraction: root.progress; usable: root.playable; commit(v) => {root.command("seek",v);} }
-            Label { x: 0; y: 107px; height: 20px; text: root.time-label; color: #ffffffad; font-size: 14px; }
+            scrub := Slider { y: 72px; width: 100%; fraction: root.progress; usable: root.playable && root.can-seek; commit(v) => {root.command("seek",v);} }
+            Label { x: 0; y: 107px; height: 20px; text: scrub.scrubbing ? root.display-time(root.current.seconds*scrub.position) : root.time-label; color: #ffffffad; font-size: 14px; }
             Label { y: 107px; height: 20px; width: 100%; horizontal-alignment: right;
-                text: root.remaining; color: #ffffffad; font-size: 14px; }
+                text: scrub.scrubbing ? "−" + root.display-time(root.current.seconds*(1 - scrub.position)) : root.remaining; color: #ffffffad; font-size: 14px; }
             Key {
                 x: -8px; y: 139px; width: 50px; height: 54px;
                 icon: @image-url("icons/shuffle.svg"); size: 24px; active: root.shuffle; usable: root.playable;
@@ -273,7 +428,7 @@ export component Player inherits Window {
             }
             for ic[k] in [@image-url("icons/rewind.svg"), root.playing ? @image-url("icons/hold.svg") : @image-url("icons/start.svg"), @image-url("icons/forward.svg")]: Key {
                 x: parent.width * (0.22 + 0.28*k) - 34px; y: 132px; width: 68px; height: 68px;
-                icon: ic; size: k == 1 ? 46px : 35px; usable: root.playable;
+                icon: ic; size: k == 1 ? 46px : 35px; usable: root.playable && (k==0 ? root.can-previous : k==2 ? root.can-next : true);
                 hit => { root.command(k == 0 ? "previous" : k == 1 ? "toggle" : "next",0); }
             }
             Glyph { x: 0; y: 220px; width: 19px; height: 19px; source: @image-url("icons/soft.svg"); tint:#ffffffb8; }
@@ -286,16 +441,25 @@ export component Player inherits Window {
             Label { x: 14px; y: 0; height: 54px; text: root.show-queue ? root.order-label : "歌词";
                 font-size: 20px; font-weight: 650; color: #ffffffcb; }
             Key { x: parent.width - 172px; y: 0; icon: @image-url("icons/lyrics.svg"); size: 23px; active: !root.show-queue;
-                hit => {root.show-queue = false;} }
+                hit => {root.reading=false;root.show-queue = false;} }
             Key { x: parent.width - 112px; y: 0; icon: @image-url("icons/queue.svg"); size: 25px; active: root.show-queue;
-                hit => {root.show-queue = true;} }
+                hit => {root.show-queue = true;if root.device {root.remote("queue",-1,"");}} }
             Key { x: parent.width - 52px; y: 0; icon: @image-url("icons/down.svg"); hit => {root.expanded = false;} }
             if root.show-queue: ListView {
-                y: 86px; width: parent.width; height: parent.height - 90px;
+                y: 86px; width: parent.width; height: parent.height - (root.device ? 152px : 90px);
                 mouse-drag-pan-enabled: true; horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
                 for song in root.queue: TrackRow {
-                    width: root.width * 0.45; song: song; playing: root.playing; active: song.id == root.current.id;
-                    choose => { root.choose(song.id); }
+                    width: root.width * 0.45; song: song; playing: root.playing; active: root.device ? song.id == root.queue-selected : song.id == root.current.id;
+                    choose => { if root.device {root.remote("jump",song.id,"");} else { root.choose(song.id); } }
+                }
+            }
+            if root.device && root.show-queue: Rectangle {
+                y: parent.height - 58px; height: 58px;
+                for name[i] in ["上一页","刷新","下一页"]: Rectangle {
+                    visible: i==0 ? root.queue-offset>0 : i==1 || root.queue-more>0;
+                    x: i*130px; width: 110px; height: 50px; border-radius: 25px; background: #ffffff19;
+                    Label {text:name;horizontal-alignment:center;}
+                    TouchArea {clicked=>{ root.remote("queue",i==0 ? max(0,root.queue-offset - 12) : i==1 ? -1 : root.queue-more,""); }}
                 }
             }
             if !root.show-queue && root.lyrics.length == 0: Label { text: root.playable ? "暂无同步歌词" : "资料库仅供浏览"; color: #ffffffaa; x: 14px; font-size: 26px; }
@@ -303,44 +467,128 @@ export component Player inherits Window {
                 x: 0; y: 80px; width: parent.width; height: parent.height - 80px;
                 content-width: self.width; content-height: root.lyrics.length * row-height + self.height;
                 private property <length> row-height: self.height/7;
-                content-y: -max(0,root.current-line) * row-height;
+                content-y: root.reading ? root.reading-y : -max(0,root.current-line) * row-height;
+                flicked => {
+                    root.reading-y = self.content-y;
+                    root.reading = true;
+                }
                 animate content-y { duration: 405ms; easing: ease-out; }
-                for verse[j] in root.lyrics: Rectangle {
+                // Recycle a window around the viewport. Keep the entire
+                // transcript in the model, including lines far off-screen.
+                private property <int> first: max(0, floor(-self.content-y / row-height) - 6);
+                for slot in max(0,min(16,root.lyrics.length - first)): Rectangle {
+                    private property <int> j: first + slot;
+                    private property <Verse> verse: root.lyrics[j];
                     x: 0; y: (j + 3) * row-height;
                     width: root.width * 0.45; height: row-height;
                     private property <int> distance: abs(j - root.current-line);
-                    opacity: distance == 0 || pad.pressed ? 1 : distance == 1 ? 0.63 : distance == 2 ? 0.39 : 0.19;
+                    opacity: distance == 0 || pad.pressed ? 1 : root.reading || root.current-line < 0 ? 0.8 : distance == 1 ? 0.63 : distance == 2 ? 0.39 : 0.19;
                     animate opacity { duration: 230ms; }
-                    Label { x: 12px; width: parent.width - 18px; height: parent.height;
-                        text: verse.line; font-size: min(36px,root.width * 0.028); font-weight: 760;
+                    Label { x: 12px; width: parent.width - (verse.line.character-count>38 ? 65px : 18px); height: parent.height;
+                        text: verse.line; font-size: min(verse.line.character-count>30 ? 23px : verse.line.character-count>15 ? 29px : 36px,root.width * 0.028); font-weight: 760;
                         wrap: word-wrap; }
-                    pad := TouchArea { enabled: root.playable; mouse-cursor: pointer;
-                        clicked => {root.command("seek",verse.start / max(root.current.seconds,1));} }
+                    pad := TouchArea { enabled: root.playable && root.can-seek && verse.start >= 0; mouse-cursor: pointer;
+                        clicked => {root.reading=false;root.command("seek",verse.start / max(root.current.seconds,1));} }
+                    if verse.line.character-count>38: Key {x:parent.width - 47px; y:0; width:47px; height:47px;
+                        icon: @image-url("icons/lyrics.svg"); size:19px; active:true;
+                        hit=>{root.full-verse=verse.line;}
+                    }
                 }
             }
         }
     }
-    if root.loaded: Rectangle {
-        x: (root.left + 16px)*(1 - root.movement) + root.edge*root.movement;
-        y: (root.dock-y + 15px)*(1 - root.movement) + root.top*root.movement;
+    if root.dock-ready: Rectangle {
+        x: (root.left + 16px)*(1 - root.movement) + root.edge*root.movement + root.follow-x;
+        y: (root.dock-y + 15px)*(1 - root.movement) + root.top*root.movement + root.follow-y;
         width: 64px + (root.jacket - 64px) * root.movement; height: self.width;
         border-radius: 11px + root.movement*9px; clip: true;
         Image { width: 100%; height: 100%; source: root.art; image-fit: cover; }
         TouchArea { mouse-cursor: pointer;
-            private property <length> origin;
+            private property <length> from-x;
+            private property <length> from-y;
+            moved => {
+                if self.pressed {
+                    root.drag-y = self.mouse-y + root.follow-y - self.from-y;
+                    root.drag-x = self.mouse-x + root.follow-x - self.from-x;
+                }
+            }
             pointer-event(e) => {
-                if e.kind == PointerEventKind.down { self.origin = self.mouse-y; }
+                if e.kind == PointerEventKind.down {
+                    self.from-y = self.mouse-y + root.follow-y;
+                    self.from-x = self.mouse-x + root.follow-x;
+                }
                 if e.kind == PointerEventKind.up {
-                    if self.mouse-y - self.origin > 48px { root.expanded = false; }
-                    else if self.mouse-y - self.origin < -48px { root.expanded = true; }
-                    else { root.expanded = !root.expanded; }
+                    if abs(root.drag-x) > 65px && abs(root.drag-x) > abs(root.drag-y) && root.playable {
+                        root.command(root.drag-x < 0px ? "next" : "previous",0);
+                    } else if root.drag-y > 48px { root.expanded = false; }
+                    else if root.drag-y < -48px { root.expanded = true; }
+                    else if abs(root.drag-y) < 10px && abs(root.drag-x) < 10px { root.expanded = !root.expanded; }
                     keys.focus();
+                }
+                if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                    root.drag-x = 0px; root.drag-y = 0px;
                 }
             }
         }
     }
-    if root.expanded && root.source-label == "无声预览": Label {
-        text: "无声预览"; color: #ffffff85; font-size: 14px; x: 24px; y: 10px; height: 26px;
+    // A second tap during the shared transition cancels it. Never let it
+    // fall through to a lyric, a row or transport controls on the new page.
+    if root.in-motion: TouchArea {
+        clicked=>{root.expanded = !root.expanded;}
+    }
+    if root.expanded && (root.source-label == "无声预览" || root.access-preview): Label {
+        text: root.access-preview ? "试听" : "无声预览"; color: #ffffff85; font-size: 14px; x: 24px; y: 10px; height: 26px;
+    }
+    if root.typing: Rectangle {
+        background: #08080bbb;
+        TouchArea { clicked => {root.typing = false;} }
+        Rectangle {
+            x: 30px; y: parent.height - 525px; width: parent.width - 60px; height: 515px;
+            background: #25252b; border-radius: 25px;
+            Label { x: 24px; y: 13px; height: 58px; width: 51%; font-size: 24px; text: root.query+root.spelling; }
+            for scope[i] in root.scopes: Rectangle {
+                x: parent.width - 480px + i*116px; y: 13px; width: 108px; height: 52px;
+                border-radius: 16px; background: root.scope==i ? #ff4568 : #ffffff0c;
+                Label { text:scope; horizontal-alignment:center; }
+                TouchArea {clicked=>{ root.scope=i; }}
+            }
+            for j in 8: Rectangle {
+                x: 12px + j*128px; y: 77px; width: 123px; height: 50px;
+                Label { text: root.choices[root.candidates+j]; horizontal-alignment:center; font-size:23px; }
+                TouchArea { enabled: root.candidates+j<root.choices.length; clicked=>{
+                    root.remote("commit",root.candidates+j,root.spelling);
+                }}
+            }
+            Key { x: parent.width - 150px; y: 75px; icon:@image-url("icons/rewind.svg"); usable:root.candidates>0;
+                hit=>{root.candidates -= 8;} }
+            Key { x: parent.width - 80px; y: 75px; icon:@image-url("icons/forward.svg"); usable:root.candidates+8<root.choices.length;
+                hit=>{root.candidates+=8;} }
+            for key[i] in ["1","2","3","4","5","6","7","8","9","0","q","w","e","r","t","y","u","i","o","p","a","s","d","f","g","h","j","k","l","删除","z","x","c","v","b","n","m","清空","空格","中 / 英"]: Rectangle {
+                x: 14px + mod(i,10)*119px; y: 137px + floor(i/10)*72px; width: 111px; height: 63px;
+                background: touch.pressed ? #ff4568 : key=="中 / 英" && root.pinyin ? #823950 : #ffffff16; border-radius: 13px;
+                Label { text:key; horizontal-alignment:center; font-size:22px; }
+                touch:= TouchArea {clicked=>{root.input-key(key);}}
+            }
+            for k[i] in ["收起","搜索"]: Rectangle {
+                x: 14px+i*599px; y: 433px; width: 590px; height: 64px; border-radius:18px;
+                background: i==0 ? #ffffff16 : #ff4568;
+                Label { text:k; horizontal-alignment:center; font-weight:650; }
+                TouchArea {clicked=>{if i==1 {root.submit-search();} else {root.typing=false;}}}
+            }
+        }
+    }
+    if root.full-verse != "": Rectangle {
+        background: #121119de;
+        TouchArea {clicked=>{root.full-verse="";}}
+        Rectangle {
+            width: parent.width*0.77; height: parent.height*0.74; background: #302c37; border-radius: 25px;
+            Key {x: parent.width - 68px;y:8px;icon:@image-url("icons/down.svg");hit=>{root.full-verse="";}}
+            Flickable {
+                y: 74px; width: parent.width - 76px; height:parent.height - 111px;
+                content-height: max(self.height,whole.preferred-height);content-width:self.width;
+                whole := Text { y:0; width:root.width*0.77 - 76px; font-size:30px;color:white;wrap:char-wrap;text:root.full-verse;}
+            }
+        }
     }
     if root.notice != "": Rectangle {
         y: parent.height - 76px; width: min(parent.width - 60px, 570px); height: 52px;

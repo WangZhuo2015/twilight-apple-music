@@ -152,11 +152,11 @@ pub fn run(out: Option<String>, rotate: bool) {
         screen.image(&path("queue.png"));
         ui.set_expanded(false);
         screen.settle(450);
-        let art = art::jacket(0, 512);
+        let art = art::jacket(0, 416);
         save(
             &path("jacket.png"),
-            512,
-            512,
+            416,
+            416,
             png::ColorType::Rgb,
             art.as_bytes(),
         );
@@ -268,6 +268,33 @@ pub fn run(out: Option<String>, rotate: bool) {
     screen.touch(2, 250., 303.);
     assert!(!ui.get_expanded(), "swipe down");
     screen.settle(430);
+    let at = ui.get_offset();
+    for _ in 0..2 {
+        screen.touch(0, 703., 735.);
+        screen.touch(2, 703., 735.);
+        screen.settle(95);
+    }
+    screen.settle(425);
+    assert!(!ui.get_expanded(), "reverse open animation");
+    assert_eq!(ui.get_current().id, 0, "no tap through");
+    assert!((at - ui.get_offset()).abs() < 1.);
+    screen.touch(0, 703., 735.);
+    screen.touch(1, 703., 590.);
+    screen.touch(2, 703., 590.);
+    screen.settle(435);
+    assert!(ui.get_expanded(), "pull open");
+    screen.touch(0, 640., 25.);
+    screen.touch(1, 640., 175.);
+    screen.touch(2, 640., 175.);
+    screen.settle(435);
+    assert!(!ui.get_expanded(), "pull close");
+    ui.set_tab(1);
+    ui.invoke_filter();
+    assert_eq!(slint::Model::row_count(&ui.get_songs()), 8);
+    ui.invoke_enter_group(0);
+    assert_eq!(slint::Model::row_count(&ui.get_songs()), 6);
+    ui.invoke_enter_group(-1);
+    ui.set_tab(0);
     ui.set_query("林屿".into());
     ui.invoke_filter();
     assert_eq!(slint::Model::row_count(&ui.get_songs()), 12);
@@ -283,5 +310,10 @@ pub fn run(out: Option<String>, rotate: bool) {
     assert_eq!(ui.get_current().id, 1);
     ui.invoke_command("previous".into(), 0.);
     assert_eq!(ui.get_current().id, 0);
-    println!("PASS search, seek, next, previous, shuffle, repeat, dock, swipe and four drags");
+    println!(
+        "PASS search, seek, next, previous, shuffle, repeat, dock, rapid reversal, pull, album, swipe and four drags"
+    );
 }
+
+#[cfg(unix)]
+pub mod display;

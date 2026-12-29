@@ -10,6 +10,8 @@ use std::{
 mod art;
 mod library;
 mod measure;
+#[cfg(unix)]
+mod remote;
 slint::slint! { #[edition = "1.19"] export { Player, Song, Verse } from "../ui/music.slint"; }
 
 fn model<T: 'static + Clone>(v: Vec<T>) -> ModelRc<T> {
@@ -117,9 +119,53 @@ fn refresh(ui: &Player, s: &Store) {
         })
         .cloned()
         .collect::<Vec<_>>();
+    let tab = ui.get_tab();
+    let is_group = matches!(tab, 1 | 2);
+    let selected = ui.get_group_id();
+    let gallery = is_group && selected < 0;
+    ui.set_gallery(gallery);
+    ui.set_artist_grid(tab == 2);
+    if is_group {
+        let key = |row: &Song| {
+            if tab == 1 {
+                (row.album.clone(), row.artist.clone())
+            } else {
+                (row.artist.clone(), slint::SharedString::default())
+            }
+        };
+        if let Some(row) = s.rows.get(selected as usize) {
+            let target = key(row);
+            ui.set_group_title(target.0.clone());
+            view.retain(|item| key(item) == target);
+        } else {
+            let mut groups = std::collections::BTreeMap::<(String, String), (Song, usize)>::new();
+            for song in view {
+                let (name, artist) = key(&song);
+                groups
+                    .entry((name.to_string(), artist.to_string()))
+                    .or_insert((song, 0))
+                    .1 += 1;
+            }
+            view = groups
+                .into_iter()
+                .map(|((name, artist), (mut item, count))| {
+                    item.title = if name.is_empty() {
+                        "未命名".into()
+                    } else {
+                        name.into()
+                    };
+                    item.artist = if artist.is_empty() {
+                        format!("{count} 首歌曲")
+                    } else {
+                        artist
+                    }
+                    .into();
+                    item
+                })
+                .collect();
+        }
+    }
     match ui.get_tab() {
-        1 => view.sort_by(|a, b| a.album.as_str().cmp(b.album.as_str())),
-        2 => view.sort_by(|a, b| a.artist.as_str().cmp(b.artist.as_str())),
         3 => {
             let mut rank = vec![0; s.rows.len()];
             for (n, i) in order(ui, s).into_iter().enumerate() {
@@ -135,7 +181,11 @@ fn tick_time(ui: &Player, s: &Store, t: f32) {
     ui.set_elapsed(t);
     ui.set_time_label(clock(t));
     ui.set_remaining(format!("-{}", clock(ui.get_current().seconds - t.floor())).into());
-    ui.set_current_line(s.lines.partition_point(|v| v.start <= t) as i32 - 1);
+    ui.set_current_line(if s.lines.first().is_some_and(|v| v.start < 0.) {
+        -1
+    } else {
+        s.lines.partition_point(|v| v.start <= t) as i32 - 1
+    });
 }
 fn artwork_key(s: &Store, index: usize) -> usize {
     if s.mode == "review" {
@@ -174,7 +224,7 @@ fn current(ui: &Player, s: &mut Store, i: usize) {
                 Image::load_from_path(&path).ok()
             })
         });
-    ui.set_art(jacket.unwrap_or_else(|| Image::from_rgb8(art::jacket(k, 512))));
+    ui.set_art(jacket.unwrap_or_else(|| Image::from_rgb8(art::jacket(k, 416))));
     ui.set_wash(art::wash(k));
     let lines = if s.mode == "review" && i == 0 {
         verses()
@@ -255,6 +305,7 @@ fn apply(ui: &Player, s: &mut Store, reply: &Value) {
         );
         ui.set_query("".into());
         ui.set_tab(0);
+        ui.set_group_id(-1);
         ui.set_offset(0.);
         ui.set_show_queue(false);
         current(ui, s, 0);
@@ -345,13 +396,21 @@ fn setup(ui: &Player, lrc: Option<PathBuf>) -> (State, Timer) {
         pending: None,
         deferred: Default::default(),
     }));
-    ui.set_art(Image::from_rgb8(art::jacket(0, 512)));
+    ui.set_art(Image::from_rgb8(art::jacket(0, 416)));
     ui.set_wash(art::wash(0));
     ui.set_source_label("连接 Mac 音乐".into());
     let (w, s) = (ui.as_weak(), state.clone());
     ui.on_source(move |name| {
         if let Some(ui) = w.upgrade() {
             request(&ui, &mut s.borrow_mut(), &name, String::new())
+        }
+    });
+    let (w, s) = (ui.as_weak(), state.clone());
+    ui.on_enter_group(move |id| {
+        if let Some(ui) = w.upgrade() {
+            ui.set_group_id(id);
+            ui.set_offset(0.);
+            refresh(&ui, &s.borrow());
         }
     });
     let (w, s) = (ui.as_weak(), state.clone());
@@ -477,6 +536,11 @@ fn main() {
     let has = |k: &str| args.iter().any(|s| s == k);
     if has("--bench") || has("--snapshots") {
         measure::run(value("--snapshots"), has("--rotate"));
+        return;
+    }
+    #[cfg(unix)]
+    if has("--surface") {
+        measure::display::run(has("--review"), has("--record"), has("--trace"));
         return;
     }
     if !cfg!(feature = "desktop") {

@@ -1,0 +1,291 @@
+"""Local Slint session. Only opaque row handles cross the UI boundary."""
+import concurrent.futures as futures
+import contextlib, json, socket, threading, time
+
+KINDS=('songs','albums','artists','playlists','recent','history','charts')
+SEARCH=('mine','find','findAlbums','findLists')
+ERROR={'login':'请先登录音乐账户','denied':'请检查音乐授权','subscription':'请检查订阅状态',
+       'limited':'服务繁忙，请稍后再试','missing':'内容已更新，请刷新','network':'网络连接失败',
+       'timeout':'请求超时，请重试','unsupported':'当前内容不支持此操作','starting':'正在准备播放'}
+
+def checked(result):
+    code=result.get('code')
+    if code!='ok':raise ValueError(ERROR.get(code,'音乐暂不可用，请重试'))
+    return result
+
+def play_request(page,index):
+    row=page['rows'][index]
+    if not row.get('available'):raise ValueError('当前项目不可用')
+    if row['type']!='songs':return dict(kind='all',ref=row['ref'])
+    data=dict(kind='play',ref=row['ref'])
+    after=[r['ref'] for r in page['rows'][index+1:] if r.get('available') and r['type']=='songs']
+    if after:data['following']=after
+    if page['more'] and page['query']['kind'] in ('songs','history','charts','find','mine','children'):
+        data['source']=dict(page['query'],offset=page['more'])
+    return data
+
+class Session:
+    def __init__(self,wire,music,keyboard):
+        self.wire,self.music,self.keyboard=wire,music,keyboard
+        self.write=threading.Lock()
+        self.end=threading.Event()
+        self.held=threading.Event()
+        self.paused=threading.Event()
+        self.revision=self.page_id=self.queue_id=0
+        self.track=None
+        self.page=None
+        self.stack=[]
+        self.queue={}
+        self.lanes={key:futures.ThreadPoolExecutor(max_workers=1) for key in
+                    ('catalog','write','detail','queue','ime','covers')}
+        self.slots=threading.BoundedSemaphore(32)
+
+    def emit(self,**data):
+        if self.end.is_set():return
+        try:
+            with self.write:
+                self.wire.sendall(json.dumps(data,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()+b'\n')
+        except OSError:self.end.set()
+
+    def schedule(self,lane,fn,*args):
+        if self.end.is_set():return
+        if not self.slots.acquire(False):
+            self.emit(error='请等待上一项操作完成')
+            return
+        def run():
+            try:
+                if not self.end.is_set():fn(*args)
+            except ValueError as e:
+                if lane not in ('detail','covers','ime'):
+                    self.emit(error=str(e) if str(e) in ERROR.values() else '请求未完成，请刷新重试')
+            except Exception:
+                if lane not in ('detail','covers','ime'):self.emit(error='音乐服务暂不可用')
+            finally:self.slots.release()
+        self.lanes[lane].submit(run)
+
+    @contextlib.contextmanager
+    def focus(self):
+        # The launcher already owns the panel. Wait for Slint to acknowledge
+        # suspension before the official account window can draw or take input.
+        self.held.clear()
+        self.paused.set()
+        try:
+            self.emit(hold=True)
+            if not self.held.wait(2):raise ValueError('无法交出屏幕')
+            yield
+        finally:
+            self.emit(hold=False)
+            self.paused.clear()
+
+    def collect(self,args):
+        return checked(self.music.call('music.collection',args))
+
+    def reset(self):
+        self.page_id+=1
+        self.queue_id+=1
+        self.page=None
+        self.stack.clear()
+        self.queue={}
+        self.track=None
+        self.emit(clear=True)
+
+    def load(self,query,revision,push=False):
+        if revision!=self.revision:return
+        self.emit(busy=True)
+        try:
+            result=self.music.call('music.collection',query)
+            if revision!=self.revision:return
+            if result.get('code') in ('login','denied','subscription'):
+                self.reset()
+            checked(result)
+            if push and self.page:self.stack.append(self.page)
+            if not push and not query.get('offset'):self.stack.clear()
+            self.page_id+=1
+            self.page=dict(query=query,rows=result.get('rows',[]),more=result.get('more',0),id=self.page_id)
+            # Retain navigation metadata. Evict old cover bytes independently
+            # of page depth so long browsing sessions still have a back path.
+            if len(self.stack)>4:
+                for row in self.stack[-5]['rows']:
+                    if row.pop('cover',None):row['hasCover']=True
+            self.show()
+        finally:
+            if revision==self.revision:self.emit(busy=False)
+
+    def show(self):
+        page=self.page
+        self.emit(page=page,back=bool(self.stack))
+        refs=list(dict.fromkeys(r['ref'] for r in page['rows'] if r.get('hasCover') and not r.get('cover')))
+        for i in range(0,len(refs),6):self.schedule('covers',self.thumbs,page,refs[i:i+6])
+
+    def thumbs(self,page,refs):
+        if self.page is not page:return
+        covers=self.collect(dict(kind='thumbs',refs=refs)).get('covers',{})
+        if self.page is not page or not covers:return
+        for r in page['rows']:
+            if r['ref'] in covers:r['cover']=covers[r['ref']]
+        self.emit(thumbs=covers,id=page['id'])
+
+    def details(self,track):
+        gen=track[1]
+        if self.track!=track:return
+        with contextlib.suppress(ValueError):
+            data=self.collect(dict(kind='artwork',generation=gen))
+            if self.track!=track:return
+            self.emit(art=data,generation=gen)
+        offset=0
+        while self.track==track and not self.end.is_set():
+            data=self.collect(dict(kind='lyrics',generation=gen,offset=offset))
+            if self.track!=track:return
+            self.emit(lines=data.get('lines',[]),offset=offset,generation=gen)
+            more=data.get('more',0)
+            if more<=offset:break
+            offset=more
+
+    def queued(self,track,offset=None):
+        if not track or track!=self.track:return
+        req=dict(kind='queue',generation=track[1])
+        if offset is not None:req.update(offset=offset)
+        for attempt in range(4):
+            if self.end.is_set() or self.track!=track:return
+            result=self.music.call('music.collection',req)
+            if result.get('code') not in ('limited','missing','starting'):break
+            if self.end.wait(.25*(attempt+1)):return
+        data=checked(result)
+        if self.track!=track:return
+        self.queue_id+=1
+        data=dict(data)
+        # MusicKit uses 1 for a single track and 2 for the whole queue.
+        # The client uses the Music.app order (off, all, one).
+        data['repeat']={0:0,1:2,2:1}.get(data.get('repeat'),0)
+        self.queue=dict(data,id=self.queue_id,generation=track[1],offset=offset or 0)
+        self.emit(queue=self.queue)
+
+    def poll(self):
+        previous=None
+        while not self.end.is_set():
+            try:
+                status=self.music.call('music.status',{})
+                track=(status.get('playerId'),status['generation']) if status.get('generation') else None
+                different=self.track!=track
+                if different:
+                    self.track=track
+                    self.queue={}
+                if different or status!=previous:
+                    self.emit(status={k:status.get(k) for k in ('generation','ref','title','artist','volume',
+                        'status','position','positionMs','length','canSeek','canNext','canPrevious','preview')})
+                    previous=status
+                if different and track:
+                    self.schedule('detail',self.details,track)
+                    self.schedule('queue',self.queued,track)
+            except (ValueError,OSError):pass
+            self.end.wait(.32)
+
+    def catalog(self,op,value,revision):
+        if revision!=self.revision:return
+        if op=='tab':self.load(dict(kind=KINDS[value]),revision)
+        elif op=='search':
+            term=value['term'].strip()
+            if term:self.load(dict(kind=SEARCH[value['scope']],term=term),revision)
+        elif op=='back' and self.stack:
+            self.page=self.stack.pop()
+            self.emit(busy=False)
+            self.show()
+        elif self.page:
+            if op=='more' and self.page['more']:
+                self.load(dict(self.page['query'],offset=self.page['more']),revision,True)
+            elif op=='refresh':self.load(self.page['query'],revision)
+            elif op=='child':
+                self.load(dict(kind='children',ref=value),revision,True)
+
+    def action(self,op,val,track):
+        if op=='account':
+            if self.music.call('music.status',{}).get('status')=='Playing':
+                self.emit(error='请先暂停播放，再切换账户')
+                return
+            self.revision+=1
+            self.music.call('music.cancel',{})
+            self.emit(busy=False)
+            self.reset()
+            self.music.call('music.browse',dict(page='library'))
+            self.reset()
+            return
+        if op=='play':
+            if track!=self.page_id:return
+            self.emit(working=True)
+            try:self.collect(val)
+            finally:self.emit(working=False)
+            return
+        if track!=self.track or not track:return
+        gen=track[1]
+        if op=='jump':
+            self.collect(dict(kind='jump',slot=val['slot'],ref=val['ref'],generation=gen))
+        elif op in ('repeat','shuffle'):
+            target={0:0,1:2,2:1}[val] if op=='repeat' else val
+            data=self.collect(dict(kind='mode',key=op,value=target,generation=gen))
+            if track==self.track:
+                if data.get(op)==target:self.emit(modes={op:val},generation=gen)
+                self.schedule('queue',self.queued,track)
+        elif op in ('toggle','next','previous','seek','volume'):
+            args=dict(action=op)
+            if op in ('seek','volume'):args['value']=val*(100 if op=='volume' else 1)
+            self.music.call('music.control',args)
+
+    def compose(self,raw):
+        self.emit(raw=raw,words=self.keyboard.call('ime.query',dict(raw=raw)) if raw else [])
+
+    def commit(self,raw,index):
+        choices=self.keyboard.call('ime.query',dict(raw=raw))
+        if index not in range(len(choices)):return
+        count=self.keyboard.call('ime.commit',dict(raw=raw,index=index))
+        self.emit(raw=raw,word=choices[index],consumed=count)
+
+    def route(self,op,v):
+        if op=='held':self.held.set()
+        elif self.paused.is_set():return
+        elif op=='commit':self.schedule('ime',self.commit,v['raw'],v['index'])
+        elif op=='ime':self.schedule('ime',self.compose,v)
+        elif op=='cancel':
+            self.revision+=1
+            self.music.call('music.cancel',{})
+            self.emit(busy=False)
+        elif op in ('tab','back','search','more','refresh','child'):
+            self.revision+=1
+            self.schedule('catalog',self.catalog,op,v,self.revision)
+        elif op in ('pick','all'):
+            page=self.page
+            if not page or page['id']!=v['id']:return
+            index=v['index']
+            row=page['rows'][index]
+            if row['type']!='songs' and op=='pick':self.route('child',row['ref'])
+            else:self.schedule('write',self.action,'play',play_request(page,index),self.page_id)
+        elif op=='jump':
+            q=self.queue
+            if q and q['id']==v['id']:self.schedule('write',self.action,op,q['rows'][v['index']],self.track)
+        elif op=='queue':self.schedule('queue',self.queued,self.track,v)
+        elif op in ('toggle','next','previous','seek','volume','shuffle','repeat','account'):
+            if op!='account' and (not self.track or self.track[1]!=v['generation']):return
+            self.schedule('write',self.action,op,v.get('value'),self.track)
+
+    def receive(self):
+        with self.wire.makefile('rb') as stream:
+            while not self.end.is_set():
+                line=stream.readline(16385)
+                if not line or len(line)>16384:break
+                try:
+                    op,v=json.loads(line)
+                    self.route(op,v)
+                except (KeyError,TypeError,IndexError,ValueError):
+                    self.emit(error='内容已更新，请重新选择')
+        self.end.set()
+
+    def start(self):
+        for target in (self.poll,self.receive):
+            threading.Thread(target=target,daemon=True).start()
+
+    def close(self):
+        self.end.set()
+        with contextlib.suppress(OSError):self.wire.shutdown(socket.SHUT_RDWR)
+        self.wire.close()
+        for lane in self.lanes.values():lane.shutdown(wait=False,cancel_futures=True)
+        self.music.close()
+        self.keyboard.close()

@@ -1,0 +1,136 @@
+"""Temporary foreground client. Never replace or stop the installed desktop."""
+from pathlib import Path
+import socket, argparse, contextlib, fcntl, os, select, signal, stat, subprocess, sys, time
+
+def require(ok,reason):
+    if not ok: raise RuntimeError(reason)
+
+def run(args):
+    sys.path[:0]=['/x08/twilight/service','/x08/apps']
+    import panel, panel_layers
+    def home():
+        status=panel.STATE.read_text().split()
+        return status[1]=='home' and 0<=time.monotonic()-int(status[-1])<6
+    require(home(),'desktop busy')
+    require(panel_layers.verified(0,panel_layers.MAIN,'a8b8g8r8'),'panel format')
+    executable=Path(args.binary).resolve(strict=True)
+    st=executable.stat()
+    require(st.st_uid==0 and stat.S_ISREG(st.st_mode) and not st.st_mode&0o022,'untrusted binary')
+    require(not args.record or args.trace,'record requires trace')
+    touch=panel.Touch(int(Path('/x08/touch-map').read_text()))
+    with contextlib.ExitStack() as stack:
+        def fd(path,mode):
+            return stack.enter_context(open(path,mode,buffering=0))
+        lock=fd('/run/x08-display','a+b')
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            # An animated portrait keeps the home lock. Let its owner close
+            # the input stream and release both planes as on screen sleep.
+            import key_service as keys
+            require(home() and not keys.FAULT.exists(),'display busy')
+            chip=keys.pwm_device()/'pwm0'
+            period=int((chip/'period').read_text())
+            duty=int((chip/'duty_cycle').read_text())
+            require(0<duty<=period,'screen off')
+            with open(keys.FAULT,'xb',buffering=0) as marker:
+                try:
+                    marker.write(f'{period} {duty}\n'.encode())
+                    for _ in range(35):
+                        time.sleep(.03)
+                        try:
+                            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:pass
+                    else:raise RuntimeError('display busy')
+                finally:
+                    if keys.FAULT.exists() and os.path.samefile(keys.FAULT,marker.fileno()):
+                        keys.FAULT.unlink()
+            for _ in range(32):
+                time.sleep(.1)
+                if home():break
+        time.sleep(.24)
+        require(home(),'desktop changed')
+        input_file=fd(panel_layers.touch_path(),'rb')
+        os.set_blocking(input_file.fileno(),False)
+        fb=fd('/dev/fb0','r+b')
+        prior=os.pread(fb.fileno(),panel.SIZE,0)
+        require(len(prior)==panel.SIZE,'short frame')
+        binary=fd(executable,'rb')
+        env={'PATH':'/usr/bin:/bin','LANG':'C','TWILIGHT_PLANE':str(fb.fileno())}
+        inherited=[fb.fileno(),binary.fileno()]
+        cmd=['twilight-music','--surface']
+        if args.review or args.trace:cmd.append('--review')
+        session=None
+        if not args.review and not args.trace:
+            # No browser, account or service channel is available in capture mode.
+            sys.path.insert(0,str(Path(__file__).resolve().parent))
+            import music, keyboard, volume_control
+            from session import Session
+            require(not list(Path('/tmp').glob('music-*/audio')),'another player is active')
+            class ForegroundMusic(music.Music):
+                def _acquire(self,contexts):
+                    # The outer display lock remains held until Slint exits.
+                    contexts.enter_context(self._focus())
+            parent,peer=socket.socketpair()
+            stack.callback(peer.close)
+            inherited.append(peer.fileno())
+            env['TWILIGHT_MUSIC']=str(peer.fileno())
+            session=Session(parent,ForegroundMusic(lambda:session.focus(),levels=volume_control),keyboard.Keyboard())
+            stack.callback(session.close)
+        if args.trace:
+            log=fd(args.trace,'xb')
+            inherited.append(log.fileno())
+            env['TWILIGHT_TRACE']=str(log.fileno())
+            cmd.append('--trace')
+        if args.record:cmd.append('--record')
+        def restore():
+            require(os.pwrite(fb.fileno(),prior,0)==panel.SIZE,'desktop restore failed')
+        stack.callback(restore)
+        child=subprocess.Popen(cmd,executable='/proc/self/fd/'+str(binary.fileno()),
+           pass_fds=inherited,stdin=subprocess.PIPE,env=env,user=panel.UID,group=panel.UID,
+           extra_groups=[],cwd='/',start_new_session=True)
+        if session:
+            peer.close()
+            session.start()
+        last=(0,0)
+        try:
+            end=time.monotonic()+args.seconds
+            while child.poll() is None and (args.seconds==0 or time.monotonic()<end) and home():
+                if session and session.end.is_set():break
+                if not select.select([input_file],[],[],.1)[0]:continue
+                packet=input_file.read(panel.EVENT.size*64)
+                if not packet:break
+                if session and session.paused.is_set():
+                    touch.reset(cancel=True)
+                    continue
+                for _,_,kind,code,value in panel.EVENT.iter_unpack(packet):
+                    event=touch.event(kind,code,value)
+                    if not event:continue
+                    op,x,y=event
+                    if args.trace or op=='cancel':return
+                    if op=='release':x,y=last
+                    last=(x,y)
+                    child.stdin.write(('%d %d %d\n'%({'press':0,'move':1,'release':2}[op],x,y)).encode())
+                child.stdin.flush()
+            require(child.poll() in (0,None),'window failed')
+        finally:
+            if child.poll() is None:
+                try:
+                    child.stdin.write(b'quit\n');child.stdin.flush();child.wait(timeout=.6)
+                except (BrokenPipeError,subprocess.TimeoutExpired):
+                    child.kill();child.wait()
+            child.stdin.close()
+    print('restored',flush=True)
+
+if __name__=='__main__':
+    os.umask(0o077)
+    def stop(*_):raise KeyboardInterrupt
+    for sig in (signal.SIGHUP,signal.SIGTERM):signal.signal(sig,stop)
+    cli=argparse.ArgumentParser()
+    cli.add_argument('binary')
+    cli.add_argument('--trace')
+    cli.add_argument('--record',action='store_true')
+    cli.add_argument('--review',action='store_true')
+    cli.add_argument('--seconds',type=int,default=0)
+    run(cli.parse_args())

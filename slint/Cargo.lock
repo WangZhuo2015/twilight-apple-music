@@ -4190,8 +4190,11 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 name = "twilight-music"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "fontique",
  "i-slint-core",
+ "image",
+ "memmap2",
  "plist",
  "png",
  "serde_json",

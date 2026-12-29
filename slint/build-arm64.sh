@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build just the headless software renderer. No device or board SDK required.
+# Build the software renderer for a host-provided surface. No device or board SDK required.
 set -eu
 cd "$(dirname "$0")"
 target=aarch64-unknown-linux-musl
