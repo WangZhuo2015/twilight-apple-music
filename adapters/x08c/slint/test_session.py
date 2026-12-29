@@ -27,7 +27,8 @@ class Music:
             return dict(code='ok',rows=[dict(row(i),slot=i-1) for i in range(1,8)],position=0,total=7)
         if k=='lyrics':
             off=args.get('offset',0)
-            return dict(code='ok',lines=[[1000+off*1000,'灯火']],more=1 if off==0 else 0)
+            # Keep the second row under the test tap while playback advances.
+            return dict(code='ok',lines=[[1000+off*9000,'灯火']],more=1 if off==0 else 0)
         if k=='artwork':return dict(code='ok',tones=['341433','ff5166','52237f'],album='海上')
         if k=='mode':return {'code':'ok',args['key']:args['value']}
         off=args.get('offset',0)
@@ -43,6 +44,61 @@ class Checks(unittest.TestCase):
         with self.assertRaises(ValueError):play_request(page,2)
         page['query']=dict(kind='recent')
         self.assertNotIn('source',play_request(page,0))
+
+    def test_poll_boost_is_bounded_to_selection_and_tail(self):
+        wire,peer=socket.socketpair()
+        with wire,peer:
+            m=Music()
+            s=Session(wire,m,m)
+            samples=iter([('Playing',20,120),('Playing',117,120),
+                          ('Paused',118,120),('Playing',29,30)])
+            def read(*_):
+                status,pos,length=next(samples)
+                return dict(status=status,position=pos,length=length)
+            delays=[]
+            def wait(delay):
+                delays.append(delay)
+                if len(delays)==4:s.end.set()
+            m.call=read
+            s.wake.wait=wait
+            s.poll()
+            self.assertEqual(delays,[.25,.08,.25,.25])
+            s.close()
+
+    def test_failed_selection_releases_status_boost(self):
+        wire,peer=socket.socketpair()
+        with wire,peer:
+            m=Music()
+            s=Session(wire,m,m)
+            def fail(*_):
+                self.assertTrue(s.selecting)
+                return dict(code='unavailable')
+            m.call=fail
+            with self.assertRaises(ValueError):
+                s.action('play',dict(kind='play'),s.page_id)
+            self.assertFalse(s.selecting)
+            self.assertTrue(s.wake.is_set())
+            s.close()
+
+    def test_details_racing_play_ack_retry_only_while_current(self):
+        wire,peer=socket.socketpair()
+        with wire,peer:
+            m=Music()
+            s=Session(wire,m,m)
+            s.track=('live',7)
+            calls=[]
+            def read(op,args):
+                calls.append(args['kind'])
+                if len(calls)==1:return dict(code='limited')
+                if len(calls)==3:s.track=('live',8)
+                return dict(code='ok')
+            m.call=read
+            events=[]
+            s.emit=lambda **msg:events.append(msg)
+            s.details(s.track)
+            self.assertEqual(calls,['artwork','artwork','lyrics'])
+            self.assertEqual(events,[dict(art=dict(code='ok'),generation=7)])
+            s.close()
 
     def test_stale(self):
         wire,peer=socket.socketpair()
@@ -180,6 +236,7 @@ class Checks(unittest.TestCase):
                     wait(lambda:any(a.get('kind')=='lyrics' and a.get('offset')==1 for _,a in m.calls))
                     tap(457,732);time.sleep(.5);snap('lyrics')
                     tap(833,520);called('seek')
+                    self.assertAlmostEqual(next(a['value'] for _,a in m.calls if a.get('action')=='seek'),10/212,places=5)
                     tap(1132,70);time.sleep(.2);snap('queue')
                     tap(900,235);called('jump')
                     tap(111,656);called('mode')

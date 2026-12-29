@@ -193,6 +193,111 @@ test('spare buffer warms at most one upcoming jacket, shares its request and all
   assert.equal(calls.length,2)
 })
 
+function upcoming() {
+  class DOMParser {
+    parseFromString(){
+      const p={textContent:'line',getAttribute:()=> '0.5'}
+      const body={getElementsByTagNameNS:()=>[p]}
+      return {documentElement:{localName:'tt'},getElementsByTagNameNS:(_,n)=>n==='body'?[body]:[]}
+    }
+  }
+  const stream=streaming({DOMParser})
+  const {kit,run,fire,audio}=stream
+  const next={...song,id:'777',attributes:{...song.attributes,name:'Next',playParams:{id:'777'}}}
+  const calls=[]
+  kit.api.music=async path=>{
+    calls.push(path)
+    return {data:{data:[{attributes:{ttml:'<tt/>'}}]}}
+  }
+  async function begin() {
+    await stream.play()
+    kit.queue={position:0,items:[song,next],nextPlayableItem:next}
+    audio.preload='metadata'
+    audio.buffered={length:1,start:()=>30,end:()=>audio.currentTime+10}
+    audio.currentTime=35
+  }
+  const tick=async t=>{
+    kit.currentPlaybackTime=t
+    fire('timeupdate')
+    await new Promise(resolve=>setImmediate(resolve))
+  }
+  const take=()=>{
+    kit.nowPlayingItem=next
+    kit.queue.position=1
+    return run({kind:'lyrics',title:'Next',duration:115,generation:2})
+  }
+  return {...stream,calls,next,begin,tick,take}
+}
+
+test('only prepare the accepted successor with headroom, including a shared media timeline',async()=>{
+  const {begin,kit,calls,next,tick,take,audio}=upcoming()
+  await begin()
+  kit.queue.nextPlayableItem=song
+  await tick(9)
+  assert.equal(audio.preload,'metadata')
+  kit.queue.nextPlayableItem=next
+  audio.buffered.end=()=>audio.currentTime+2
+  await tick(10)
+  assert.equal(audio.preload,'metadata')
+  audio.buffered.end=()=>audio.currentTime+10
+  await tick(2)
+  assert.equal(audio.preload,'auto')
+  audio.buffered.end=()=>audio.currentTime+6
+  await tick(12)
+  audio.buffered.end=()=>audio.currentTime+10
+  for (const key of ['shuffleMode','repeatMode']) {
+    kit[key]=1
+    await tick(13)
+    kit[key]=0
+  }
+  await tick(109)
+  assert.equal(calls.length,0)
+  await tick(14)
+  kit.queue.items[1]={...next}
+  await tick(15)
+  assert.equal(kit.queue.position,0)
+  assert.equal(kit.nowPlayingItem,song)
+  assert.equal(audio.currentTime,35)
+  const result=await take()
+  assert.equal(result.lines[0][0],500)
+  assert.deepEqual(calls,['/v1/catalog/us/songs/777/lyrics'])
+})
+test('preparation failure never poisons a current read or causes a retry loop',async()=>{
+  const {begin,kit,calls,tick,take}=upcoming()
+  await begin()
+  const music=kit.api.music
+  let failures=0
+  kit.api.music=async()=>{failures++;throw Error('offline')}
+  await tick(9)
+  await tick(10)
+  assert.equal(failures,1)
+  kit.api.music=music
+  assert.equal((await take()).code,'ok')
+  assert.equal(calls.length,1)
+})
+test('queued data is discarded on replacement, logout and storefront change',async()=>{
+  for (const change of ['slot','login','region']) {
+    const {begin,kit,run,calls,tick,take}=upcoming()
+    await begin()
+    const music=kit.api.music
+    let release
+    kit.api.music=()=>new Promise(resolve=>{release=resolve})
+    await tick(9)
+    if (change==='slot') kit.queue.items[1]=song
+    if (change==='region') kit.storefrontId='uk'
+    if (change==='login') {
+      kit.isAuthorized=false
+      assert.equal((await run({kind:'songs'})).code,'login')
+      kit.isAuthorized=true
+    }
+    release({data:{data:[{attributes:{ttml:'<tt/>'}}]}})
+    await new Promise(resolve=>setImmediate(resolve))
+    kit.api.music=music
+    assert.equal((await take()).code,'ok')
+    assert.equal(calls.length,1)
+  }
+})
+
 test('a finished next-cover decode is reused at the cut and stays inside the signed-in player',async()=>{
   let reads=0, decodes=0, closed=0
   const jpeg='data:image/jpeg;base64,/9j/AA=='

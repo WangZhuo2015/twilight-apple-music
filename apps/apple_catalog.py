@@ -295,6 +295,7 @@ class Library:
         self.mutating = threading.Lock()
         self.queue_reader = None
         self.queue_seq = None
+        self.successor = None
         self.reading_queue = threading.Lock()
         self.details = None
         self.thumbs = None
@@ -574,6 +575,17 @@ class Library:
                     self.art.pop(expired,None)
         clean = safe_result(value)
         clean.pop('edition',None)
+        # A hint can suppress a stale media clock, never supply a title,
+        # duration or command target. Keep it across queue pagination only.
+        if args['kind']=='queue' and clean.get('code')=='ok':
+            position = clean.get('position')
+            if position is not None and not clean.get('shuffle') and not clean.get('repeat'):
+                for row in clean.get('rows',()):
+                    if row.get('slot')==position+1 and row['duration']>32:
+                        self.successor = (args['generation'],row['title'],row['duration'])
+                        break
+            else:
+                self.successor = None
         # A fresh library read must prove the entire ordered batch, including
         # different recordings with identical display metadata. The old page
         # never supplies a usable player handle or a catalog identifier.
@@ -678,6 +690,8 @@ class Library:
                 return
             with self.cache:
                 self.queue_seq = ident if snapshot else None
+                if not snapshot or args.get('offset') is None:
+                    self.successor = None
             worker = threading.Thread(target=self._execute,
                 args=(channel,ident,args,expected,slot),daemon=True)
             if snapshot:
@@ -693,7 +707,8 @@ class Library:
                 else:
                     self.writer = None
                 self._answer(channel,ident,{'code':'limited'})
-            return
+                return
+            return args['kind'] in PLAYBACK
         if not self.worker:
             self.worker = threading.Thread(target=self._serve, args=(channel,), daemon=True)
             self.worker.start()

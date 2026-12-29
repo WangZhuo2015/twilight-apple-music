@@ -642,6 +642,26 @@ class MusicTests(unittest.TestCase):
             peer.send(b'x')
             self.assertFalse(task.result(timeout=2))
 
+    def test_queue_hint_defers_only_verified_stale_duration_even_at_second_one(self):
+        seat=Seat(None,'native')
+        lib=seat.catalog=music._CATALOG['Library']()
+        self.addCleanup(lib.close)
+        old=dict(playing(),length=197,pos=196)
+        seat.report(old,1)
+        mixed=dict(old,title='B',pos=1)
+        rows=[dict(type='songs',id='2',title='B',slot=1,duration=206)]
+        args=dict(kind='queue',generation=seat.generation)
+        lib._result(args,dict(code='ok',rows=rows,total=2,position=0,shuffle=0,repeat=0),{})
+        self.assertTrue(seat.waiting_for_title(old,mixed,10))
+        self.assertTrue(seat.waiting_for_title(old,mixed,10.1))
+        self.assertFalse(seat.waiting_for_title(old,dict(mixed,length=206),10.2))
+        self.assertFalse(seat.waiting_for_title(old,dict(mixed,title='C'),11))
+        self.assertTrue(seat.waiting_for_title(old,mixed,12))
+        self.assertTrue(seat.waiting_for_title(old,mixed,14))
+        self.assertFalse(seat.waiting_for_title(old,mixed,15.1))
+        seat.generation+=1
+        self.assertFalse(seat.waiting_for_title(old,mixed,15))
+
     def test_handoff_only_defers_an_uncommanded_native_tail_reset_for_a_bounded_time(self):
         seat=Seat(None,'native')
         old=dict(playing(),pos=178)

@@ -36,6 +36,7 @@ class Session:
         self.revision=self.page_id=self.queue_id=0
         self.track=None
         self.switch_until=0.
+        self.selecting=False
         self.gap_until=0.
         self.page=None
         self.stack=[]
@@ -92,6 +93,7 @@ class Session:
         self.queue={}
         self.track=None
         self.switch_until=0.
+        self.selecting=False
         self.gap_until=0.
         self.emit(clear=True)
 
@@ -135,17 +137,27 @@ class Session:
             if r['ref'] in covers:r['cover']=covers[r['ref']]
         self.emit(thumbs=covers,id=page['id'])
 
+    def detail(self,track,kind,**fields):
+        # A valid clock can arrive before the play writer releases its slot.
+        # Retry only transient contention, never wait on a replaced track.
+        args=dict(kind=kind,generation=track[1],**fields)
+        for delay in (0,.1,.2,.4,.8):
+            if self.end.wait(delay) or self.track!=track:return None
+            result=self.music.call('music.collection',args)
+            if self.track!=track:return None
+            if result.get('code') not in ('limited','starting'):break
+        return checked(result)
+
     def details(self,track):
         gen=track[1]
-        if self.track!=track:return
         with contextlib.suppress(ValueError):
-            data=self.collect(dict(kind='artwork',generation=gen))
-            if self.track!=track:return
+            data=self.detail(track,'artwork')
+            if data is None:return
             self.emit(art=data,generation=gen)
         offset=0
         while self.track==track and not self.end.is_set():
-            data=self.collect(dict(kind='lyrics',generation=gen,offset=offset))
-            if self.track!=track:return
+            data=self.detail(track,'lyrics',offset=offset)
+            if data is None:return
             self.emit(lines=data.get('lines',[]),offset=offset,generation=gen)
             more=data.get('more',0)
             if more<=offset:break
@@ -159,7 +171,10 @@ class Session:
             if self.end.is_set() or self.track!=track:return
             result=self.music.call('music.collection',req)
             if result.get('code') not in ('limited','missing','starting'):break
-            if self.end.wait(.25*(attempt+1)):return
+            # An obsolete request must not occupy the only queue worker
+            # through an entire retry delay after the next song has started.
+            for _ in range(5*(attempt+1)):
+                if self.end.wait(.05) or self.track!=track:return
         data=checked(result)
         if self.track!=track:return
         self.queue_id+=1
@@ -196,8 +211,12 @@ class Session:
         waiting=False
         clock_deadline=0.
         while not self.end.is_set():
+            near_end=False
             try:
                 status=self.music.call('music.status',{})
+                length=status.get('length') or 0
+                near_end=(status.get('status')=='Playing' and 32<length<604800
+                          and 0<=length-(status.get('position') or 0)<=3)
                 # Ignore the brief MSE sample with no finite clock. A real
                 # unbounded stream is still presented after the grace period.
                 now=time.monotonic()
@@ -227,7 +246,7 @@ class Session:
                     self.schedule('detail',self.details,track)
                     self.schedule('queue',self.queued,track)
             except (ValueError,OSError):pass
-            self.wake.wait(.08 if self.switch_until>time.monotonic() else .25)
+            self.wake.wait(.08 if self.selecting or self.switch_until>time.monotonic() or near_end else .25)
             self.wake.clear()
 
     def catalog(self,op,value,revision):
@@ -261,9 +280,12 @@ class Session:
             return
         if op=='play':
             if track!=self.page_id:return
+            self.selecting=True
+            self.wake.set()
             self.emit(working=True)
             try:self.collect(val)
             finally:
+                self.selecting=False
                 self.emit(working=False)
                 self.wake.set()
             return

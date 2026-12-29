@@ -252,32 +252,53 @@
     return lines
   }
 
-  // Chrome reports an unbounded MSE duration until the last fragment arrives.
-  // Use the same bounded JPEG cache for the next *actual* item. The
-  // active recording gets the first four seconds and the end of the song
-  // to itself. Do not select, seek or touch the player's media requests.
-  function nextJacket(source,time,duration) {
+  function lyricId(media) {
+    const params=media?.attributes?.playParams
+    return [params?.catalogId,params?.id,media?.id].map(String).find(s=>/^\d{1,20}$/.test(s))
+  }
+  // The selected MusicKit queue is the sole owner of the audio timeline.
+  // Hint only the active element. Never open another stream or move the
+  // playhead. Warm one accepted successor once the current song is buffered.
+  function prepareNext(source,time,duration) {
     if (!signed || !contentCurrent() || source.paused || source.seeking || !kit.isPlaying ||
-        !Number.isFinite(time) || !Number.isFinite(duration) || duration<=32 || time<4 ||
-        time>duration-15 || cache.warming || cache.write || cache.skip ||
+        !Number.isFinite(time) || !Number.isFinite(duration) || duration<=32 || time<1 ||
+        time>duration-15 || cache.write || cache.skip ||
         kit.shuffleMode || kit.repeatMode || window.navigator?.connection?.saveData) return
     const queue=kit.queue, slot=queue?.position
     if (!Number.isSafeInteger(slot) || slot<0 || !kit.nowPlayingItem?.id ||
         queue.items?.[slot]?.id!==kit.nowPlayingItem.id) return
     const next=queue.items[slot+1]
-    const image=next?.attributes?.artwork?.url
-    if (!next?.id || typeof image!=='string' || !image || image.length>1200 ||
-        cache.lastWarm===next.id || cache.large.has(image)) return
-    // Check buffered time on the element timeline even after a gapless
-    // change. A later clock tick will retry if the current track is short
-    // of data. A failed speculative request won't be retried in a loop.
+    const playable=queue.nextPlayableItem
+    if (!next?.id || (playable && playable.id!==next.id)) return
     const ranges=source.buffered
     for (let i=0; i<ranges?.length; i++) {
-      if (!(ranges.start(i)<=source.currentTime && ranges.end(i)>=source.currentTime+4)) continue
-      cache.lastWarm=next.id
-      cache.warming=true
-      const release=()=>{cache.warming=false}
-      artwork({image},true,false,true).then(release,release)
+      const ahead=ranges.end(i)-source.currentTime
+      if (!(ranges.start(i)<=source.currentTime && ahead>=4)) continue
+      if (source.preload==='metadata' || source.preload==='none') source.preload='auto'
+      const image=next.attributes?.artwork?.url
+      // A full initial buffer can afford to prepare for a quick skip.
+      if ((time>=4 || ahead>=16) && typeof image==='string' && image && image.length<=1200 &&
+          !cache.warming && cache.lastWarm!==next.id && !cache.large.has(image)) {
+        cache.lastWarm=next.id
+        cache.warming=true
+        const release=()=>{cache.warming=false}
+        artwork({image},true,false,true).then(release,release)
+      }
+      // Give the current track priority. Never issue a speculative read for
+      // the same slot twice or allow a late result to replace current lyrics.
+      const id=lyricId(next)
+      if ((time>=8 || (time>=3 && ahead>=16)) && id && next.attributes?.hasLyrics!==false &&
+          !cache.readingAhead && ahead>=8 && (cache.ahead?.item!==next.id || cache.ahead.id!==id)) {
+        const entry=cache.ahead={item:next.id,id}
+        const valid=()=>contentCurrent() && cache.ahead===entry && !kit.shuffleMode &&
+          !kit.repeatMode && kit.queue?.items?.[slot+1]?.id===entry.item &&
+          (kit.queue.position===slot || kit.queue.position===slot+1)
+        cache.readingAhead=true
+        read(catalog+'songs/'+id+'/lyrics',{})
+          .then(result=>valid() && transcript(result.data?.[0]?.attributes?.ttml,valid))
+          .then(parsed=>{if (parsed && valid()) entry.parsed=parsed})
+          .catch(()=>{}).finally(()=>{cache.readingAhead=false})
+      }
       break
     }
   }
@@ -311,7 +332,7 @@
         const rate = source.playbackRate
         const length = source.duration
         const duration = kit.currentPlaybackDuration
-        try { nextJacket(source,time,duration) } catch { /* artwork never blocks a clock */ }
+        try { prepareNext(source,time,duration) } catch { /* preparation never blocks a clock */ }
         // On the last MSE fragment Chrome can switch from infinity to a
         // fractional duration. Handing the clock back then drops a second
         // in MPRIS and looks like a different song. Keep the original clock
@@ -685,8 +706,7 @@
     const now = currentSong()
     if (!now) return state('missing')
     const a = now.attributes
-    const id = [a.playParams?.catalogId, a.playParams?.id, now.id]
-      .map(v=>String(v)).find(s=>/^\d{1,20}$/.test(s))
+    const id = lyricId(now)
     const stillPlaying = () => contentCurrent() && !!now.id && currentSong()?.id === now.id
     try {
       if (kind === 'artwork') {
@@ -700,9 +720,13 @@
       const key = id+'/'+request.generation
       if (offset && cache.lyrics?.key!==key) return state('missing')
       if (!offset) {
-        const result = await read(catalog+'songs/'+id+'/lyrics',{})
-        if (!stillPlaying()) return state('missing')
-        const parsed = await transcript(result.data?.[0]?.attributes?.ttml,stillPlaying)
+        const ahead=cache.ahead
+        let parsed=ahead?.id===id && ahead.item===now.id && ahead.parsed
+        if (!parsed) {
+          const result = await read(catalog+'songs/'+id+'/lyrics',{})
+          if (!stillPlaying()) return state('missing')
+          parsed = await transcript(result.data?.[0]?.attributes?.ttml,stillPlaying)
+        }
         if (!stillPlaying()) return state('missing')
         if (!parsed) return state('unavailable')
         cache.lyrics = {key,parsed}
@@ -989,6 +1013,7 @@
         // A late refusal still evicts personal data. Do not tear down an
         // unrelated playback command or its write barrier in the same session.
         delete cache.lyrics
+        delete cache.ahead
         cache.access={}
         for (const map of [cache.pages,cache.media,cache.rated,cache.images,cache.small,cache.large])
           map.clear()

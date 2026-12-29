@@ -30,9 +30,20 @@ URL = 'https://music.apple.com/'
 HOME = Path('/home/music')
 EVENT = struct.Struct('llHHi')
 HERE = Path(__file__).resolve().parent
-# Standalone Slint deployments share the installed catalog and browser.
+# Standalone Slint can ship a matching catalog pair while continuing to
+# use the installed browser, controls and private profile.
+CATALOG = HERE/'apple_catalog.py'
 if Path(__file__).name == 'slint-kiosk':
     HERE = Path('/x08/twilight/bin')
+    pair=(CATALOG,CATALOG.with_suffix('.js'))
+    if not any(path.exists() for path in pair):
+        CATALOG=HERE/'apple_catalog.py'
+    else:
+        for path in (CATALOG.parent,*pair):
+            info=path.lstat()
+            expected=stat.S_ISDIR if path==CATALOG.parent else stat.S_ISREG
+            if info.st_uid or info.st_mode&0o022 or not expected(info.st_mode):
+                raise PermissionError('unsafe catalog')
 # Keep the kiosk and its matching toolbar in the same release. The board
 # helpers belong to R8 and are pinned when this overlay is installed.
 BOARD = Path('/x08/apps') if HERE == Path('/x08/twilight/bin') else HERE
@@ -1643,9 +1654,18 @@ class TwilightSeat:
                 previous['status']==current['status']=='Playing' and
                 previous.get('service')==current.get('service') and
                 32<previous['length']<604800 and previous['pos']>=previous['length']-3 and
-                current['pos']<=2):
+                current['pos']<=3):
             if not self.handoff_until:self.handoff_until=now+1.8
-            if now<self.handoff_until:
+            # A clock reset can precede the new label by over a second.
+            # Allow one additional bounded interval only for a verified
+            # mismatch. Never infer a duration from an upcoming item.
+            hint=getattr(self.catalog,'successor',None)
+            if (now<self.handoff_until+1.2 and isinstance(hint,tuple) and len(hint)==3 and
+                    hint[0]==self.generation and
+                    hint[1]==current['title'] and current['length']==previous['length'] and
+                    abs(hint[2]-current['length'])>2):
+                return True
+            if now<self.handoff_until and current['pos']<=2:
                 if not current['title'] or not 0<current['length']<604800:return True
                 same_title=current['title']==previous['title']
                 same_length=current['length']==previous['length']
@@ -1690,7 +1710,10 @@ class TwilightSeat:
                 now=time.monotonic()
                 # A successful SDK response can arrive before the first
                 # finite MPRIS clock. Poll briefly during a handoff only.
-                deadline=now+(.14 if now<boost_until else .95)
+                near_end=(self.native and current and current.get('status')=='Playing' and
+                          32<current.get('length',0)<604800 and
+                          0<=current['length']-current.get('pos',0)<=3)
+                deadline=now+(.10 if near_end or now<boost_until else .95)
             ready=select.select(sources,[],[],max(0,deadline-time.monotonic()))[0]
             if activity in ready:
                 os.read(activity,4096)
@@ -1705,7 +1728,11 @@ class TwilightSeat:
                 self.catalog.fragment(cmd)
                 continue
             if self.native and cmd.startswith(b'Q'):
-                self.catalog.submit(self.channel,cmd[1:],current,self.generation)
+                # A selection can publish a finite clock before play() resolves.
+                # Do not spend this burst on a cold library read or thumbnails.
+                if self.catalog.submit(self.channel,cmd[1:],current,self.generation) is True:
+                    boost_until=time.monotonic()+12
+                    deadline=min(deadline,time.monotonic()+.10)
                 continue
             if cmd.startswith(b'f') or cmd==b'plibrary':
                 if self.native:
@@ -1742,7 +1769,7 @@ class TwilightSeat:
                 prefix=b'R'
                 deadline=time.monotonic()+.12
                 if self.native:
-                    boost_until=time.monotonic()+4.2
+                    boost_until=time.monotonic()+9
         return False
 
 
@@ -2410,7 +2437,7 @@ def kiosk(fb, touch, run, mode, rear=None, seat=None):
             # navigation. A login starts a separate, normal Chrome after exit.
             if not bus:return 15
             with contextlib.ExitStack() as kit:
-                catalog=runpy.run_path(str(HERE/'apple_catalog.py'))['Library']()
+                catalog=runpy.run_path(str(CATALOG))['Library']()
                 seat.catalog=kit.enter_context(contextlib.closing(catalog))
                 player=kit.enter_context(contextlib.closing(player_module().Player(bus)))
                 child=catalog.launch(command)

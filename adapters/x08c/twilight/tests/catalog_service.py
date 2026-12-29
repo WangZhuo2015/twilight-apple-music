@@ -352,7 +352,7 @@ class CatalogTests(unittest.TestCase):
         validate=Mock(wraps=req)
         with patch.dict(lib.submit.__globals__,request=validate):
             for seq,expected in enumerate(('playback','ok'),1):
-                lib.submit(None,json.dumps([seq,dict(kind='play',ref=ref)]))
+                self.assertIs(lib.submit(None,json.dumps([seq,dict(kind='play',ref=ref)])),True)
                 lib.writer.join(1)
                 self.assertEqual(validate.call_count,seq)
                 self.assertEqual(lib._answer.call_args.args[2]['code'],expected)
