@@ -12,10 +12,11 @@ node --test twilight/tests/*.test.mjs
 
 ## Mac 调试
 
-按[宿主的快速开始](https://github.com/WangZhuo2015/x08c-alpine#mac)把四个仓库放在同一目录。运行下面的命令，或加上 `--library 文件路径` 指定本地输入。输入文件请保存在代码仓库外。
+按[宿主的快速开始](https://github.com/WangZhuo2015/x08c-alpine#mac)把本仓库和 x08c-alpine 放在同一目录。无需其他应用仓库。第一条命令启动应用，第二条运行回归。可在第一条命令末尾加上 `--library 文件路径` 指定本地输入。输入文件请保存在代码仓库外。
 
 ```sh
-python3 -B ../x08c-alpine/workspace.py mac --page music
+python3 -B ../x08c-alpine/workspace.py mac --apps music --page music
+python3 -B ../x08c-alpine/workspace.py check --apps music
 ```
 
 Mac 适配器读取从音乐 App 导出的资料库 XML。仅浏览和搜索曲名与艺人，忽略媒体地址，不读取音频、登录或播放。订阅、歌词、队列与连续播放的状态转换有独立的离线测试。

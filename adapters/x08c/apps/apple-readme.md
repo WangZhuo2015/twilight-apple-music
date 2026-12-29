@@ -129,7 +129,7 @@ X08C 功放连接左 DAC。应用独立的 PulseAudio 将浏览器输出送往 x
 
 ## 官方 Chrome 运行库与回退
 
-本机已经安装完毕。应用压缩包不分发 Google 浏览器及其自带组件。已安装的独立运行库在 /x08/apple-runtime，约 576.1 MiB。重新安装应用包会继续识别此目录。若要临时回退，在音响控制台执行 `touch /x08/apple-chromium` 后重新进入应用。移除该标记即可恢复 Chrome。
+应用压缩包不分发 Google 浏览器及其自带组件。已安装的独立运行库在 /x08/apple-runtime，约 576.1 MiB。重新安装应用包会继续识别此目录。若要临时回退，在音响控制台执行 `touch /x08/apple-chromium` 后重新进入应用。移除该标记即可恢复 Chrome。
 
 全新设备先按下节安装基础依赖，再把源码目录的 apple-music、apple_runtime.py、apple-runtime-test.py、build-apple-runtime.py 和 apple-debian-arm64.json 放在同一只读源码目录。在音响 root 控制台执行 `python3 -IB build-apple-runtime.py`。需至少 950 MiB 空闲空间，另确认 glib-compile-schemas 命令存在。构建脚本从官方地址下载完整 Chrome，按固定 SHA-256 核对。Debian 131 个依赖的版本和哈希由本次经 Debian 签名校验的 trixie 与 trixie-security 索引生成。先验哈希再解包，不执行 Debian 维护脚本。脚本只做全新部署，不覆盖已存在的运行库。上游清理旧包或需要安全升级时，维护者需从新官方清单与签名索引重新核对固定版本并重做验收。该目录不会通过 Alpine apk 自动升级。
 
@@ -137,7 +137,7 @@ X08C 功放连接左 DAC。应用独立的 PulseAudio 将浏览器输出送往 x
 
 ## 基础环境与 Chromium 回退
 
-当前真机已安装依赖和本机用户。仅在重新部署时，在已部署应用包的 Alpine 3.25 aarch64 音响控制台以 root 执行一次下列命令。安装脚本使用 Alpine 官方 main、community 签名包，复用已有依赖。Chromium 单包展开约 301 MiB，图形、字体和音频依赖还会额外占用空间。应用启动不会自动安装软件。音量功能需要 pulseaudio-utils 中的 pactl。
+仅在重新部署时，在已部署应用包的 Alpine 3.25 aarch64 音响控制台以 root 执行一次下列命令。安装脚本使用 Alpine 官方 main、community 签名包，复用已有依赖。Chromium 单包展开约 301 MiB，图形、字体和音频依赖还会额外占用空间。应用启动不会自动安装软件。音量功能需要 pulseaudio-utils 中的 pactl。
 
 ```sh
 /x08/apps/apple-install

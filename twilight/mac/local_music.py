@@ -51,3 +51,8 @@ class Library:
             query = (''.join(self.terms.pop(args['token'])) if 'token' in args else args['term']).casefold()
             rows = [r for r in rows if query in (r['title']+' '+r['subtitle']).casefold()]
         return dict(code='ok',rows=rows[offset:offset+24],more=offset+24 if offset+24<len(rows) else 0)
+
+
+# Local adapter interface v1. Construction only reads an explicitly provided file.
+API_VERSION = 1
+open_local = Library
