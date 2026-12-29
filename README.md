@@ -4,6 +4,10 @@
 
 另有独立的 [Slint 原生前端](slint/README.md)，支持 Mac 音乐 App 控制、XML 浏览、ARM64 离屏测试和 [X08C 实屏客户端](adapters/x08c/slint/README.md)。两种前端可以分别构建。Slint 可选配 [Rust 目录服务](data/README.md)，支持本机曲库快照和 Apple Music API 直连。
 
+## DIY 音响用户
+
+[组装 X08C 标准版](adapters/x08c/slint/README.md#标准版)后，在音响上登录自己的 Apple Music 账号即可。无需申请 Apple 开发者账号、配置应用密钥或运行项目专用服务器。订阅曲目需要有效订阅。缓存页由 Rust 本地读取，在线查询和订阅播放仍使用设备上的官方网页会话。
+
 ## 独立测试
 
 在当前仓库用 Node.js 22 或更新版本运行。无需安装前端依赖、连接音响或登录账号。

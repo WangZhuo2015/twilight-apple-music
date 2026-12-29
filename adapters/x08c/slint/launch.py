@@ -188,6 +188,7 @@ if __name__=='__main__':
     cli.add_argument('--record',action='store_true')
     cli.add_argument('--review',action='store_true')
     cli.add_argument('--api-credentials',type=Path)
-    cli.add_argument('--authorize-api',type=Path)
+    if Path(__file__).with_name('music_grant.py').is_file():
+        cli.add_argument('--authorize-api',type=Path)
     cli.add_argument('--seconds',type=int,default=0)
     run(cli.parse_args())
