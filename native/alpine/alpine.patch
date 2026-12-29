@@ -1,23 +1,60 @@
 --- a/cmd/amcore/main.go
 +++ b/cmd/amcore/main.go
-@@ -30 +30,16 @@
--	if _, e := runtimefiles.Platform(); e != nil {
-+	if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" {
-+		switch flag.Arg(0) {
-+		case "local":
-+			if e := localQueue(flag.Args()[1:]); e != nil {
-+				fmt.Fprintln(os.Stderr, "Local ALAC playback failed:", e)
-+				os.Exit(1)
-+			}
-+			return
-+		case "version", "serve", "":
-+			// The media engine and protocol are independent of the
-+			// subscription runtime. Never use a different platform's bundle.
+@@ -50,0 +51,2 @@
++	case "local":
++		err = localQueue(flag.Args()[1:])
+@@ -66 +68,10 @@
+-		fmt.Fprintln(os.Stderr, "Native core operation failed; check the bundle, network and native sign-in.")
++		key, _ := runtimefiles.Platform()
++		switch {
++		case mode == "local":
++			fmt.Fprintln(os.Stderr, "Local ALAC playback failed:", err)
++		case key == "linux-arm64" && (mode == "auth" || mode == "setup"):
++			fmt.Fprintf(os.Stderr, "Native setup failed: platform=%s helper=%s runtimeManifest=%t\n",
++				key, runtimefiles.HelperStatus(key, filepath.Join(*bundle, runtimefiles.HelperName())), runtimefiles.ManifestPresent(key))
 +		default:
-+			fmt.Fprintln(os.Stderr, "No supported subscription runtime for Linux ARM64")
-+			os.Exit(2)
++			fmt.Fprintln(os.Stderr, "Native core operation failed; check the bundle, network and native sign-in.")
 +		}
-+	} else if _, e := runtimefiles.Platform(); e != nil {
+--- a/runtimefiles/setup.go
++++ b/runtimefiles/setup.go
+@@ -44,4 +44 @@
+-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" || (runtime.GOOS == "windows" || runtime.GOOS == "linux") && runtime.GOARCH == "amd64" {
+-		return runtime.GOOS + "-" + runtime.GOARCH, nil
+-	}
+-	return "", errors.New("unsupported")
++	return hostPlatform(runtime.GOOS, runtime.GOARCH)
+@@ -109,8 +106,8 @@
+-	if _, e = os.Stat(filepath.Join(bundle, helperName())); e != nil {
+-		return errors.New("setup")
+-	}
+-	name := "x64.json"
+-	if strings.HasPrefix(key, "darwin") {
+-		name = "arm64.json"
+-	}
+-	raw, _ := locks.ReadFile("locks/" + name)
++	if HelperStatus(key, filepath.Join(bundle, helperName())) != "present" {
++		return errors.New("setup")
++	}
++	name := filepath.Base(manifestName(key))
++	raw, e := locks.ReadFile("locks/" + name)
++	if e != nil {
++		return errors.New("setup")
++	}
+--- a/service/service.go
++++ b/service/service.go
+@@ -13,0 +14 @@
++	"github.com/InkCitrus/apple-music-native-core/runtimefiles"
+@@ -143 +144,5 @@
+-		_, he := os.Stat(s.config.Native.Helper)
++		key, err := runtimefiles.Platform()
++		if err != nil {
++			return nil, err
++		}
++		helper := runtimefiles.HelperStatus(key, s.config.Native.Helper)
+@@ -145 +150,2 @@
+-		return map[string]any{"helperPresent": he == nil, "sessionPresent": te == nil}, nil
++		return map[string]any{"platform": key, "helperPresent": helper == "present", "helperStatus": helper,
++			"runtimeManifestPresent": runtimefiles.ManifestPresent(key), "sessionPresent": te == nil}, nil
 --- a/audio/queue_portable_impl.h
 +++ b/audio/queue_portable_impl.h
 @@ -9,0 +10 @@

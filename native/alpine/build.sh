@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build only the Linux/arm64 media engine. No account or SDK setup.
+# Build the Linux/arm64 core and host checks. No account or SDK setup.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 rev=f732912783bce13e49a4521af73cbe18356972ff
@@ -25,6 +25,7 @@ tar -xzf "$archive" --strip-components 1 -C "$work/src"
     cd "$work/src"
     patch -s -p1 < "$here/alpine.patch"
     cp "$here/overlay/codec/"*.go codec/
+    cp "$here/overlay/runtimefiles/"*.go runtimefiles/
     cp "$here/overlay/cmd/amcore/"*.go cmd/amcore/
     export GOOS=linux GOARCH=arm64 CGO_ENABLED=1 GOTOOLCHAIN=local
     export CC="$here/zig-cc" CXX="$here/zig-cxx"
@@ -34,7 +35,7 @@ tar -xzf "$archive" --strip-components 1 -C "$work/src"
     go build -trimpath -mod=readonly -buildvcs=false -ldflags="$flags" -o "$work/bin/amcore" ./cmd/amcore
     if [ "${AMCORE_TESTS:-0}" = 1 ]; then
         mkdir "$work/bin/tests"
-        for package in codec cmd/amcore; do
+        for package in runtimefiles codec cmd/amcore; do
             go test -c -trimpath -mod=readonly -buildvcs=false -ldflags="$flags" \
                -o "$work/bin/tests/${package##*/}.test" "./$package"
         done

@@ -2,7 +2,20 @@
 
 这份移植支持本地未加密 ALAC 播放。Slint 的 Apple Music 订阅点播仍使用原有播放器。这里没有可在 Alpine ARM64 上使用的订阅播放组件，也不读取浏览器或账号数据。
 
-基于 [InkCitrus/apple-music-native-core 0.2.0](https://github.com/InkCitrus/apple-music-native-core/tree/f732912783bce13e49a4521af73cbe18356972ff)。上游 macOS ARM64 的音频输出依赖 Apple 平台。这里沿用 Linux 便携音频队列，给 ARM64 的 ALAC 解码器明确设置小端字节序，并限定使用 PulseAudio，避免在服务缺失时直接打开 ALSA。保留上游订阅运行环境的平台检查。
+基于 [InkCitrus/apple-music-native-core 0.2.0](https://github.com/InkCitrus/apple-music-native-core/tree/f732912783bce13e49a4521af73cbe18356972ff)。上游 macOS ARM64 的音频输出依赖 Apple 平台。这里沿用 Linux 便携音频队列，给 ARM64 的 ALAC 解码器明确设置小端字节序，并限定使用 PulseAudio，避免在服务缺失时直接打开 ALSA。保留订阅授权检查。
+
+## Linux ARM64 初始化
+
+命令行和标准输入输出服务均识别 `linux-arm64`。服务的 `doctor` 返回以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| platform | 当前的操作系统与 CPU 架构 |
+| helperStatus | 原生组件是否存在、具备执行权限且符合 ARM64 ELF 基本格式。此检查不会启动组件。 |
+| runtimeManifestPresent | 构建中是否内置匹配当前平台的运行库清单 |
+| sessionPresent | 原生服务能否读取已有的会话 |
+
+平台与订阅播放能力分别检查。上游当前版本未提供 Linux ARM64 的播放组件和运行库清单。该目标不会自动选择 macOS ARM64 或 Linux x64 的清单。缺少组件时，命令行初始化返回 1，服务返回 `setup`，不会下载依赖或发起登录。此结果无法判断 Apple 库是否能在设备上加载。
 
 ## 构建与验证
 
@@ -12,11 +25,12 @@
 AMCORE_TESTS=1 ./build.sh ./arm64-out
 ```
 
-将输出目录放在 Alpine ARM64 设备上，进入该目录运行。测试只比较解码结果，不打开声卡。
+将输出目录放在 Alpine ARM64 设备上，进入该目录运行。平台测试和解码测试均不打开声卡。
 
 ```sh
 ./amcore version
 printf '%s\n' '{"id":1,"method":"hello"}' '{"id":2,"method":"doctor"}' '{"id":3,"method":"close"}' | ./amcore serve
+(cd tests && ./runtimefiles.test -test.v)
 (cd tests && ./codec.test -test.v && ./amcore.test -test.v -test.run 'TestReadALAC|TestInvalidALACEntry')
 ```
 
