@@ -4195,6 +4195,7 @@ dependencies = [
  "i-slint-core",
  "i-slint-renderer-software",
  "image",
+ "libc",
  "memmap2",
  "plist",
  "png",

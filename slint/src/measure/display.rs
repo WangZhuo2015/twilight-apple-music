@@ -12,8 +12,27 @@ fn channel(name: &str) -> File {
     // Launcher sends one uniquely owned inherited descriptor per channel.
     unsafe { File::from_raw_fd(fd) }
 }
-const WIDTH: usize = 800;
-const HEIGHT: usize = 1280;
+#[cfg(target_os = "linux")]
+fn usage() -> [i64; 4] {
+    let mut stats = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage completely initializes its output on success.
+    let r = unsafe {
+        if libc::getrusage(libc::RUSAGE_THREAD, stats.as_mut_ptr()) != 0 {
+            return [0; 4];
+        }
+        stats.assume_init()
+    };
+    let us = |v: libc::timeval| v.tv_sec as i64 * 1_000_000 + v.tv_usec as i64;
+    [
+        us(r.ru_utime) + us(r.ru_stime),
+        r.ru_majflt as i64,
+        r.ru_minflt as i64,
+        r.ru_nivcsw as i64,
+    ]
+}
+
+pub(super) const WIDTH: usize = 800;
+pub(super) const HEIGHT: usize = 1280;
 const FRAME: usize = WIDTH * HEIGHT * 4;
 const STEP: Duration = Duration::from_nanos(16_666_667);
 fn blit(dst: &mut [u8], src: &[u8]) {
@@ -55,13 +74,21 @@ fn ambient(wash: &SharedPixelBuffer<Rgb8Pixel>) -> Vec<u8> {
         return vec![];
     }
     let mut out = vec![0; WIDTH * HEIGHT * 3];
-    for y in 0..HEIGHT {
-        let x = (HEIGHT - 1 - y) * 192 / HEIGHT;
-        let row = &mut out[y * WIDTH * 3..(y + 1) * WIDTH * 3];
-        for (i, dst) in row.chunks_exact_mut(3).enumerate() {
-            let at = (i * 120 / WIDTH * 192 + x) * 3;
-            dst.copy_from_slice(&wash.as_bytes()[at..at + 3]);
+    let stride = WIDTH * 3;
+    let mut y = 0;
+    let bytes = wash.as_bytes();
+    while y < HEIGHT {
+        let col = (HEIGHT - 1 - y) * 192 / HEIGHT;
+        let end = HEIGHT - (col * HEIGHT).div_ceil(192);
+        let line = &mut out[y * stride..(y + 1) * stride];
+        for (i, dst) in line.chunks_exact_mut(3).enumerate() {
+            let at = (i * 120 / WIDTH * 192 + col) * 3;
+            dst.copy_from_slice(&bytes[at..at + 3]);
         }
+        for row in y + 1..end {
+            out.copy_within(y * stride..(y + 1) * stride, row * stride);
+        }
+        y = end;
     }
     out
 }
@@ -201,7 +228,8 @@ fn gesture() -> Vec<(u64, u8, f32, f32)> {
     for (ms, x, y, dy, len) in [
         (350, 862., 618., -444., 1200),
         (2060, 454., 735., 0., 65),
-        (2860, 837., 533., 0., 60),
+        (2690, 303., 655., 0., 60),
+        (3120, 303., 655., 0., 60),
         (3610, 1130., 70., 0., 60),
         (4140, 420., 655., 0., 65),
         (4930, 187., 655., 0., 65),
@@ -257,7 +285,7 @@ pub fn run(review: bool, record: bool, trace: bool) {
     });
     let mut events = gesture().into_iter().peekable();
     let mut film = Film {
-        bytes: Vec::with_capacity(if record { 192008 * 360 } else { 0 }),
+        bytes: Vec::with_capacity(if record { 192008 * 410 } else { 0 }),
         log: String::new(),
         capture: record,
     };
@@ -285,12 +313,16 @@ pub fn run(review: bool, record: bool, trace: bool) {
     let mut previous = presentation_key(&client);
     let mut motion: Option<(Instant, Motion)> = None;
     let mut lead = 0.;
+    let mut last_card = jacket::Card::read(&ui);
+    let mut cards = [last_card; 2];
     'frames: loop {
         let now = Instant::now();
         if now < due {
             std::thread::sleep(due - now);
         }
         let begin = Instant::now();
+        #[cfg(target_os = "linux")]
+        let profile = timings.is_some().then(usage);
         if ui.get_closing() {
             break;
         }
@@ -317,6 +349,7 @@ pub fn run(review: bool, record: bool, trace: bool) {
                 client.repaint = false;
                 first = true;
                 motion = None;
+                ui.set_transferring(false);
             }
         }
         let at = start.elapsed().as_millis() as u64;
@@ -368,7 +401,22 @@ pub fn run(review: bool, record: bool, trace: bool) {
             motion = Some((begin, effect));
         }
         let incoming_wash = ui.get_wash();
+        if sheet {
+            ui.set_transferring(true);
+        }
+        let current_card = jacket::Card::read(&ui);
+        if sheet {
+            cards = if view.0 {
+                [last_card, current_card]
+            } else {
+                [current_card, last_card]
+            };
+        }
+        last_card = current_card;
         let tint = transition && !sheet && incoming_wash != last_wash;
+        let sheet_light = (sheet && transition)
+            .then(|| incoming_wash.to_rgb8())
+            .flatten();
         let colors = tint.then(|| (last_wash.to_rgb8(), incoming_wash.to_rgb8()));
         last_wash = incoming_wash;
         previous = view;
@@ -437,6 +485,8 @@ pub fn run(review: bool, record: bool, trace: bool) {
                 });
                 washes = if let Some((Some(a), Some(b))) = colors {
                     [ambient(&a), ambient(&b)]
+                } else if let Some(w) = sheet_light {
+                    [ambient(&w), vec![]]
                 } else {
                     [vec![], vec![]]
                 };
@@ -451,6 +501,7 @@ pub fn run(review: bool, record: bool, trace: bool) {
             lead = match effect {
                 Motion::Sheet(true) => {
                     std::mem::swap(&mut prior, &mut mixed);
+                    cards[0].y -= (count * 2) as i32;
                     0.
                 }
                 Motion::Sheet(false) => (count * 2) as f32 / 800.,
@@ -490,23 +541,44 @@ pub fn run(review: bool, record: bool, trace: bool) {
             let stamp = if transition { frame_begin } else { from };
             motion = Some((stamp, effect));
             let frames = if matches!(effect, Motion::Sheet(_)) {
-                20.
+                25.
             } else {
-                15.
+                18.
             };
             let t = ((1. + stamp.elapsed().as_secs_f32() * 60.) / frames).min(1.);
             if t >= 1. {
                 motion = None;
+                ui.set_transferring(false);
                 blit(&mut plane, screen.buf.as_bytes());
             } else {
+                let eased = match effect {
+                    Motion::Sheet(_) => 1. - (1. - t).powi(4) * (1. + 4. * t),
+                    Motion::Cover(_) => t * t * (3. - 2. * t),
+                };
+                let progress = lead + (1. - lead) * eased;
                 compose(
                     &mut mixed,
                     &prior,
                     screen.buf.as_bytes(),
                     effect,
-                    lead + (1. - lead) * t * t * (3. - 2. * t),
+                    progress,
                     &washes,
                 );
+                if let Motion::Sheet(open) = effect {
+                    let (base, full) = if open {
+                        (&prior[..], screen.buf.as_bytes())
+                    } else {
+                        (screen.buf.as_bytes(), &prior[..])
+                    };
+                    jacket::transfer(
+                        &mut mixed,
+                        full,
+                        base,
+                        &washes[0],
+                        cards,
+                        if open { progress } else { 1. - progress },
+                    );
+                }
                 blit(&mut plane, &mixed);
             }
             changed = true;
@@ -530,6 +602,22 @@ pub fn run(review: bool, record: bool, trace: bool) {
                 transition as u8,
                 motion.is_some() as u8
             );
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Some(out)) = (profile, timings.as_mut()) {
+            if begin.elapsed() >= Duration::from_millis(14) {
+                let after = usage();
+                let _ = writeln!(
+                    out,
+                    "work {} {} {} {} {} {}",
+                    start.elapsed().as_micros(),
+                    begin.elapsed().as_micros(),
+                    after[0] - before[0],
+                    after[1] - before[1],
+                    after[2] - before[2],
+                    after[3] - before[3]
+                );
+            }
         }
         if changed && trace {
             let t = start.elapsed().as_micros() as u64;

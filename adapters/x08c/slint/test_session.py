@@ -66,6 +66,8 @@ class Checks(unittest.TestCase):
             s=Session(wire,m,m)
             s.track=('test',3)
             s.switch_until=20
+            original=dict(active=True,playerId='test',status='Playing',generation=3,position=9)
+            self.assertTrue(s.buffering(original,9))
             pending=dict(active=True,status='Paused',generation=4,position=8)
             self.assertTrue(s.buffering(pending,10))
             gap=dict(active=True,status='Stopped')

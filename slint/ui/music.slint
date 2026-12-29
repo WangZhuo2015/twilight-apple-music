@@ -121,6 +121,10 @@ export component Player inherits Window {
     in property <bool> has-back;
     in property <bool> has-more;
     in property <bool> working;
+    in property <string> pending-name;
+    in property <image> pending-cover;
+    private property <bool> preparing: root.working && !root.live-track && root.pending-name != "";
+
     in property <bool> buffering;
     in property <bool> live-track;
     in property <bool> can-seek: true;
@@ -202,7 +206,7 @@ export component Player inherits Window {
     private property <length> follow-x: clamp(drag-x * 0.38, -92px, 92px);
     animate follow-y {duration: 75ms; easing:ease-out;}
     animate follow-x {duration: 75ms; easing:ease-out;}
-    animate movement { duration: 360ms; easing: cubic-bezier(0.22,0.8,0.2,1); }
+    animate movement { duration: 430ms; easing: cubic-bezier(0.21,0.78,0.19,1); }
     private property <bool> in-motion: self.movement > 0 && self.movement < 1;
     pure function display-time(seconds: float) -> string {
         return floor(seconds/60) + ":" + (mod(floor(seconds),60) < 10 ? "0" : "") + mod(floor(seconds),60);
@@ -364,10 +368,13 @@ export component Player inherits Window {
             x: root.left; y: root.dock-y; height: 94px; width: root.right-width; border-radius: 28px;
             background: @linear-gradient(124deg, #37353e, #2b2a31);
             border-color: #ffffff12; border-width: 1px;
-            Label { x: root.dock-ready ? 105px : 34px; y: 17px; height: 32px; font-size: 20px; font-weight: 650; width: parent.width - 430px;
-                text: root.dock-ready ? root.current.title : "尚未播放"; }
-            Label { x: root.dock-ready ? 105px : 34px; y: 48px; height: 27px; width: parent.width - 430px; font-size: 16px; color: #ffffffa0;
-                text: root.dock-ready ? root.current.artist : "选择资料库开始"; }
+            Label { x: root.dock-ready || root.preparing ? 105px : 34px; y: 17px; height: 32px; font-size: 20px; font-weight: 650; width: parent.width - 430px;
+                text: root.preparing ? root.pending-name : root.dock-ready ? root.current.title : "尚未播放"; }
+            if root.preparing: Rectangle {
+                x: 16px; y: 15px; width: 64px; height: 64px; border-radius: 11px; clip:true;
+                Image { width:100%; height:100%; source:root.pending-cover; image-fit:cover; } }
+            Label { x: root.dock-ready || root.preparing ? 105px : 34px; y: 48px; height: 27px; width: parent.width - 430px; font-size: 16px; color: #ffffffa0;
+                text: root.preparing ? "正在连接播放器…" : root.dock-ready ? root.current.artist : "选择资料库开始"; }
             TouchArea { x: 0; width: parent.width - 320px; enabled: root.dock-ready; mouse-cursor: pointer;
                 private property <length> origin-y;
                 moved => {if self.pressed {root.drag-y = min(0px,self.mouse-y - self.origin-y);}}
@@ -500,10 +507,15 @@ export component Player inherits Window {
             }
         }
     }
+    private property <length> pause-inset: root.playable && !root.playing && !root.buffering ? root.jacket*0.046 : 0px;
+    animate pause-inset { duration: 260ms; easing: cubic-bezier(0.2,0.78,0.22,1); }
+    in property <bool> transferring;
+    out property <length> cover-x: (root.left + 16px)*(1 - root.placement) + root.edge*root.placement + (root.transferring ? 0px : root.follow-x) + root.pause-inset*root.placement;
+    out property <length> cover-y: (root.dock-y + 15px)*(1 - root.placement) + root.top*root.placement + (root.transferring ? 0px : root.follow-y) + root.pause-inset*root.placement;
+    out property <length> cover-size: 64px + (root.jacket - 64px - root.pause-inset*2)*root.placement;
     if root.dock-ready: Rectangle {
-        x: (root.left + 16px)*(1 - root.placement) + root.edge*root.placement + root.follow-x;
-        y: (root.dock-y + 15px)*(1 - root.placement) + root.top*root.placement + root.follow-y;
-        width: 64px + (root.jacket - 64px) * root.placement; height: self.width;
+        x: root.cover-x; y: root.cover-y;
+        width: root.cover-size; height: self.width;
         border-radius: 11px + root.placement*9px; clip: true;
         Image { width: 100%; height: 100%; source: root.art; image-fit: cover; }
         TouchArea { mouse-cursor: pointer;
@@ -539,7 +551,7 @@ export component Player inherits Window {
     if root.in-motion: TouchArea {
         clicked=>{root.expanded = !root.expanded;}
     }
-    if root.buffering: Rectangle {
+    if root.buffering || (root.working && root.live-track): Rectangle {
         y: root.expanded ? 17px : root.dock-y - 51px;
         x: root.expanded ? root.edge + (root.jacket - 136px)/2 : root.left;
         width: 136px; height: 34px; border-radius: 17px; background: #231820df;

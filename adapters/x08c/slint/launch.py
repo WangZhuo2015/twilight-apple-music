@@ -5,6 +5,32 @@ import socket, argparse, contextlib, fcntl, os, select, signal, stat, subprocess
 def require(ok,reason):
     if not ok: raise RuntimeError(reason)
 
+def retain_ui(stack,binary):
+    # The browser competes with file-backed UI code for the page cache.
+    # Keep only this bounded, verified executable resident for this display
+    # lease. Never change system limits. Unmapping releases the lock on exit.
+    import ctypes, mmap
+    size=os.fstat(binary.fileno()).st_size
+    if not 0<size<=24*1024*1024:return False
+    try:
+        available=int(Path('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0])
+        if available<192*1024:return False
+        # A writable private mapping would fault in a separate copy. Use
+        # a read-only mapping so the child's executable shares these pages.
+        libc=ctypes.CDLL(None)
+        libc.mmap.restype=ctypes.c_void_p
+        length=ctypes.c_size_t(size)
+        addr=libc.mmap(None,length,mmap.PROT_READ,mmap.MAP_SHARED,binary.fileno(),ctypes.c_long(0))
+        if addr==ctypes.c_void_p(-1).value:return False
+        ptr=ctypes.c_void_p(addr)
+        if libc.mlock(ptr,length):
+            libc.munmap(ptr,length)
+            return False
+        stack.callback(libc.munmap,ptr,length)
+        return True
+    except (AttributeError,ValueError,IndexError,OSError,MemoryError):
+        return False
+
 def run(args):
     sys.path[:0]=['/x08/twilight/service','/x08/apps']
     import panel, panel_layers
@@ -57,6 +83,7 @@ def run(args):
         prior=os.pread(fb.fileno(),panel.SIZE,0)
         require(len(prior)==panel.SIZE,'short frame')
         binary=fd(executable,'rb')
+        if not (args.review or args.trace):retain_ui(stack,binary)
         env={'PATH':'/usr/bin:/bin','LANG':'C','TWILIGHT_PLANE':str(fb.fileno())}
         inherited=[fb.fileno(),binary.fileno()]
         cmd=['twilight-music','--surface']

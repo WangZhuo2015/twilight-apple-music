@@ -31,6 +31,7 @@ class Session:
         self.write=threading.Lock()
         self.end=threading.Event()
         self.held=threading.Event()
+        self.wake=threading.Event()
         self.paused=threading.Event()
         self.revision=self.page_id=self.queue_id=0
         self.track=None
@@ -175,6 +176,10 @@ class Session:
         # Chrome can publish Paused(new title, old time) and then Stopped
         # between two live generations. Keep the transport mounted during this
         # gap, but never let an old command operate on the incoming song.
+        if (self.track and status.get('active') and status.get('status')=='Playing'
+                and (status.get('playerId'),status.get('generation'))==self.track
+                and now<self.switch_until):
+            return True
         if not self.track or not status.get('active') or status.get('status')=='Playing':
             self.gap_until=0.
             if not self.track or not status.get('active') or status.get('generation')!=self.track[1]:
@@ -222,7 +227,8 @@ class Session:
                     self.schedule('detail',self.details,track)
                     self.schedule('queue',self.queued,track)
             except (ValueError,OSError):pass
-            self.end.wait(.12 if self.switch_until>time.monotonic() else .25)
+            self.wake.wait(.08 if self.switch_until>time.monotonic() else .25)
+            self.wake.clear()
 
     def catalog(self,op,value,revision):
         if revision!=self.revision:return
@@ -257,14 +263,20 @@ class Session:
             if track!=self.page_id:return
             self.emit(working=True)
             try:self.collect(val)
-            finally:self.emit(working=False)
+            finally:
+                self.emit(working=False)
+                self.wake.set()
             return
         if track!=self.track or not track:return
         gen=track[1]
-        if op in ('next','previous','jump'):
+        if op in ('next','previous','jump') and not (op=='jump' and val['slot']==self.queue.get('position')):
             self.switch_until=time.monotonic()+9
+            self.wake.set()
         if op=='jump':
-            self.collect(dict(kind='jump',slot=val['slot'],ref=val['ref'],generation=gen))
+            try:self.collect(dict(kind='jump',slot=val['slot'],ref=val['ref'],generation=gen))
+            except ValueError:
+                self.switch_until=0.
+                raise
         elif op in ('repeat','shuffle'):
             target={0:0,1:2,2:1}[val] if op=='repeat' else val
             data=self.collect(dict(kind='mode',key=op,value=target,generation=gen))
@@ -275,7 +287,9 @@ class Session:
             args=dict(action=op)
             if op in ('seek','volume'):args['value']=val*(100 if op=='volume' else 1)
             if op=='toggle':self.switch_until=0.
-            try:self.music.call('music.control',args)
+            try:
+                self.music.call('music.control',args)
+                self.wake.set()
             except ValueError:
                 self.switch_until=0.
                 raise
@@ -334,6 +348,7 @@ class Session:
 
     def close(self):
         self.end.set()
+        self.wake.set()
         with contextlib.suppress(OSError):self.wire.shutdown(socket.SHUT_RDWR)
         self.wire.close()
         for lane in self.lanes.values():lane.shutdown(wait=False,cancel_futures=True)

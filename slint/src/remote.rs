@@ -125,8 +125,17 @@ impl Client {
         ui.on_source(move |_| {
             let _ = tx.send(json!(["tab", 0]));
         });
-        let (tx, c) = (sender.clone(), cursor.clone());
+        let (tx, c, w) = (sender.clone(), cursor.clone(), ui.as_weak());
         ui.on_choose(move |index| {
+            use slint::Model;
+            if let Some(ui) = w.upgrade() {
+                if let Some(row) = ui.get_songs().row_data(index as usize) {
+                    if row.album == "歌曲" {
+                        ui.set_pending_name(row.title);
+                        ui.set_pending_cover(row.cover);
+                    }
+                }
+            }
             let _ = tx.send(json!(["pick",{"id":c.borrow().page,"index":index}]));
         });
         let (tx, c, w) = (sender.clone(), cursor.clone(), ui.as_weak());
@@ -263,6 +272,8 @@ impl Client {
             ui.set_playing(false);
             ui.set_live_track(false);
             ui.set_buffering(false);
+            ui.set_pending_name("".into());
+            ui.set_pending_cover(Image::default());
             ui.set_playable(false);
             ui.set_current(Song::default());
             ui.set_expanded(false);
@@ -289,6 +300,10 @@ impl Client {
         }
         if let Some(x) = v["working"].as_bool() {
             ui.set_working(x);
+            if !x {
+                ui.set_pending_name("".into());
+                ui.set_pending_cover(Image::default());
+            }
         }
         if let Some(x) = v["raw"].as_str() {
             if x == ui.get_spelling().as_str() {
